@@ -822,6 +822,12 @@ def _setup_eagle3_model(
     # from_training_args() builds decoder layers from verifier_config.num_hidden_layers,
     # not the num_layers kwarg, so this must be set explicitly.
     verifier_config.num_hidden_layers = num_layers
+    # layer_types is also read directly from verifier_config (not regenerated from
+    # num_hidden_layers), so trim it to match — otherwise the drafter config is saved
+    # with the verifier's full layer_types list (e.g. 36 for Qwen3-4B), causing a
+    # transformers validation error at vLLM load time.
+    if hasattr(verifier_config, "layer_types") and isinstance(verifier_config.layer_types, list):
+        verifier_config.layer_types = verifier_config.layer_types[:num_layers]
 
     d2t_path = Path(data_path) / "d2t.npy"
     t2d_path = Path(data_path) / "t2d.npy"
