@@ -17,8 +17,9 @@ set -euo pipefail
 
 CLUSTER_NAME="${SPARK_TEST_CLUSTER:-spark-test}"
 NAMESPACE="${SPARK_TEST_NAMESPACE:-spark-test}"
-SPARK_OPERATOR_VERSION="${SPARK_OPERATOR_VERSION:-2.1.0}"
-SPARK_OPERATOR_IMAGE_TAG="${SPARK_OPERATOR_IMAGE_TAG:-latest}"
+# Keep the released chart and controller together so their CRDs and RBAC match.
+SPARK_OPERATOR_VERSION="${SPARK_OPERATOR_VERSION:-2.6.0}"
+SPARK_OPERATOR_IMAGE_TAG="${SPARK_OPERATOR_IMAGE_TAG:-$SPARK_OPERATOR_VERSION}"
 K8S_VERSION="${K8S_VERSION:-1.32.0}"
 KIND_BIN="${KIND:-kind}"
 
@@ -114,12 +115,13 @@ install_spark_operator() {
     kubectl config use-context "kind-${CLUSTER_NAME}" 2>/dev/null || true
 
     if [[ "${SPARK_OPERATOR_PRELOAD_IMAGE:-0}" == "1" ]]; then
+        local operator_image="ghcr.io/kubeflow/spark-operator/controller:${SPARK_OPERATOR_IMAGE_TAG}"
         local node_arch
         node_arch="$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}' 2>/dev/null)" || node_arch=""
         if [[ -n "$node_arch" ]]; then
             log_info "Preloading controller image for $node_arch..."
-            if docker pull --platform "linux/${node_arch}" ghcr.io/kubeflow/spark-operator/controller:latest 2>/dev/null; then
-                "$KIND_BIN" load docker-image ghcr.io/kubeflow/spark-operator/controller:latest --name "$CLUSTER_NAME" 2>/dev/null || log_warn "kind load failed, helm will pull from node"
+            if docker pull --platform "linux/${node_arch}" "$operator_image" 2>/dev/null; then
+                "$KIND_BIN" load docker-image "$operator_image" --name "$CLUSTER_NAME" 2>/dev/null || log_warn "kind load failed, helm will pull from node"
             fi
         fi
     fi
@@ -326,22 +328,6 @@ EOF
     phase_end "ensure_sparkconnect_rbac"
 }
 
-# Apply SparkConnect CRD from vendored hack/crds (Helm chart may not include it).
-apply_sparkconnect_crd() {
-    phase_start "apply_sparkconnect_crd"
-    local script_dir repo_root crd_file
-    script_dir="$(cd "$(dirname "$0")" && pwd)"
-    repo_root="$(cd "$script_dir/.." && pwd)"
-    crd_file="$repo_root/hack/crds/sparkoperator.k8s.io_sparkconnects.yaml"
-    if [[ -f "$crd_file" ]]; then
-        log_info "Applying SparkConnect CRD (controller requires it)"
-        kubectl apply -f "$crd_file"
-    else
-        log_warn "SparkConnect CRD not found at $crd_file; controller may CrashLoopBackOff"
-    fi
-    phase_end "apply_sparkconnect_crd"
-}
-
 apply_crd_only() {
     phase_start "apply_crd_only"
     kubectl config use-context "kind-${CLUSTER_NAME}" 2>/dev/null || true
@@ -410,7 +396,6 @@ main() {
         apply_crd_only
     else
         ensure_sparkconnect_rbac
-        apply_sparkconnect_crd
         if [[ "$SPARK_OPERATOR_IMAGE_TAG" == "local" ]]; then
             phase_start "kind_load_local_image"
             log_info "Loading locally built controller image into Kind..."

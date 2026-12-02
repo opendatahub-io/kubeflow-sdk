@@ -42,23 +42,14 @@ jobs:
           uv sync --extra spark
           uv pip install pytest pytest-timeout
 
+      - name: Test in-cluster runner
+        run: uv run pytest test/e2e/spark/run_in_cluster_test.py -v
+
       - name: Install Kind, kubectl, and Helm
         run: |
           curl -Lo ./kind "https://kind.sigs.k8s.io/dl/v0.26.0/kind-linux-amd64" && chmod +x ./kind && sudo mv ./kind /usr/local/bin/kind
           curl -Lo ./kubectl "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" && chmod +x ./kubectl && sudo mv ./kubectl /usr/local/bin/kubectl
           curl -sSfL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
-
-      - name: Checkout spark-operator
-        uses: actions/checkout@v6
-        with:
-          repository: kubeflow/spark-operator
-          path: spark-operator
-          fetch-depth: 1
-
-      - name: Build Spark Operator image
-        run: |
-          docker build -t ghcr.io/kubeflow/spark-operator/controller:local ./spark-operator
-        timeout-minutes: 10
 
       - name: Setup Kind cluster with Spark Operator
         run: |
@@ -66,7 +57,6 @@ jobs:
         env:
           SPARK_TEST_CLUSTER: spark-test
           SPARK_TEST_NAMESPACE: spark-test
-          SPARK_OPERATOR_IMAGE_TAG: local
         timeout-minutes: 15
 
       - name: Build and load Spark E2E runner image (in-cluster)
@@ -88,6 +78,11 @@ jobs:
       - name: Collect logs on failure
         if: failure()
         run: |
-          kubectl get pods -n spark-test
-          kubectl get sparkconnect -n spark-test 2>/dev/null || true
-          kubectl logs -n spark-test -l app.kubernetes.io/component=server --tail=100 || true
+          kubectl get pods -n spark-test -o wide || true
+          kubectl get sparkconnect,sparkapplications -n spark-test -o yaml || true
+          kubectl describe jobs -n spark-test || true
+          kubectl get events -n spark-test --sort-by=.lastTimestamp || true
+          for pod in $(kubectl get pods -n spark-test -o name); do
+            kubectl logs -n spark-test "$pod" --all-containers=true --tail=100 || true
+          done
+          kubectl logs -n spark-operator deployment/spark-operator-controller --tail=200 || true
