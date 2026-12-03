@@ -35,6 +35,12 @@ CHECKPOINT_EPHEMERAL_VOLUME_SIZE = "50Gi"
 # Cloud storage URI schemes
 S3_URI_SCHEME = "s3://"
 
+# Torch Elastic shutdown timeout env var (requires torch >= 2.12).
+TORCH_ELASTIC_SHUTDOWN_TIMEOUT_ENV = "TORCH_ELASTIC_SHUTDOWN_TIMEOUT"
+
+# Buffer added to the shutdown timeout when setting the pod termination grace period.
+SHUTDOWN_GRACE_BUFFER_SECONDS = 60
+
 # vLLM sidecar constants (for speculator DATA_ONLY mode)
 VLLM_SIDECAR_CONTAINER_NAME = "vllm-sidecar"
 VLLM_SIDECAR_PORT = 8234

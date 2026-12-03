@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 from urllib.parse import urlparse
@@ -19,6 +20,8 @@ from kubeflow.trainer.rhai.constants import (
     CHECKPOINT_VOLUME_NAME,
     PVC_URI_SCHEME,
     S3_URI_SCHEME,
+    SHUTDOWN_GRACE_BUFFER_SECONDS,
+    TORCH_ELASTIC_SHUTDOWN_TIMEOUT_ENV,
 )
 from kubeflow.trainer.types import types
 
@@ -371,6 +374,65 @@ def apply_output_dir_uri_to_pod_overrides(
     return resolved_output_dir, runtime_patches
 
 
+def apply_shutdown_timeout_overrides(
+    trainer: RHAITrainer,
+    trainer_cr: "models.TrainerV1alpha1Trainer",
+    runtime_patches: list | None,
+) -> tuple["models.TrainerV1alpha1Trainer", list]:
+    """Set TORCH_ELASTIC_SHUTDOWN_TIMEOUT and the pod termination grace period.
+
+    Uses the trainer's shutdown_timeout_seconds attribute. User-provided env vars
+    and runtime patch values take precedence.
+
+    Args:
+        trainer: RHAI trainer instance.
+        trainer_cr: Trainer custom resource to inject the env var into.
+        runtime_patches: Existing runtime patches list.
+
+    Returns:
+        Tuple of (updated_trainer_cr, updated_runtime_patches).
+    """
+    shutdown_timeout = getattr(trainer, "shutdown_timeout_seconds", None)
+    if not isinstance(shutdown_timeout, int) or isinstance(shutdown_timeout, bool):
+        return trainer_cr, runtime_patches if runtime_patches is not None else []
+
+    if runtime_patches is None:
+        runtime_patches = []
+
+    sdk_patch = None
+    for patch in runtime_patches:
+        if patch.get("manager") == RUNTIME_PATCH_MANAGER:
+            sdk_patch = patch
+            break
+
+    if sdk_patch is None:
+        sdk_patch = {"manager": RUNTIME_PATCH_MANAGER}
+        runtime_patches.append(sdk_patch)
+
+    # A user-provided TORCH_ELASTIC_SHUTDOWN_TIMEOUT wins.
+    torch_timeout = shutdown_timeout
+    env_vars = list(trainer_cr.env) if trainer_cr.env else []
+    for env_var in env_vars:
+        if env_var.name == TORCH_ELASTIC_SHUTDOWN_TIMEOUT_ENV:
+            with contextlib.suppress(TypeError, ValueError):
+                torch_timeout = int(env_var.value)
+            break
+    else:
+        env_vars.append(
+            models.IoK8sApiCoreV1EnvVar(
+                name=TORCH_ELASTIC_SHUTDOWN_TIMEOUT_ENV,
+                value=str(shutdown_timeout),
+            )
+        )
+        trainer_cr.env = env_vars
+
+    pod_spec = _get_pod_spec_from_runtime_patch(sdk_patch)
+    if "terminationGracePeriodSeconds" not in pod_spec:
+        pod_spec["terminationGracePeriodSeconds"] = torch_timeout + SHUTDOWN_GRACE_BUFFER_SECONDS
+
+    return trainer_cr, runtime_patches
+
+
 def get_cloud_storage_credential_env_vars(
     core_api: "client.CoreV1Api",
     data_connection_name: str,
@@ -551,6 +613,11 @@ def setup_rhai_trainer_storage(
     else:
         if runtime_patches is None:
             runtime_patches = []
+
+    # Apply torchrun shutdown timeout and pod termination grace period overrides.
+    trainer_cr, runtime_patches = apply_shutdown_timeout_overrides(
+        trainer, trainer_cr, runtime_patches
+    )
 
     # Inject cloud storage credentials if applicable
     trainer_cr = inject_cloud_storage_credentials(trainer, trainer_cr, core_api, namespace)
