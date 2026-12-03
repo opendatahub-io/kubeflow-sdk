@@ -819,6 +819,12 @@ def _setup_eagle3_model(
     if hasattr(verifier_config, "text_config"):
         verifier_config = verifier_config.text_config
     target_vocab_size = verifier_config.vocab_size
+    # from_training_args() builds decoder layers from verifier_config.num_hidden_layers,
+    # not the num_layers kwarg, so this must be set explicitly.
+    verifier_config.num_hidden_layers = num_layers
+    # layer_types is read directly from verifier_config, not regenerated, so trim it too.
+    if hasattr(verifier_config, "layer_types") and isinstance(verifier_config.layer_types, list):
+        verifier_config.layer_types = verifier_config.layer_types[:num_layers]
 
     d2t_path = Path(data_path) / "d2t.npy"
     t2d_path = Path(data_path) / "t2d.npy"
