@@ -15,42 +15,9 @@
 """Run Spark example scripts inside the cluster as a Job (in-cluster URL, no port-forward)."""
 
 import contextlib
-import json
 import os
 import subprocess
 import tempfile
-import time
-
-
-def _wait_for_job(job_name: str, namespace: str, timeout_sec: int) -> tuple[bool, str]:
-    """Wait for either completion or failure, preserving time to collect pod logs."""
-    deadline = time.monotonic() + timeout_sec
-    while (remaining := deadline - time.monotonic()) > 0:
-        try:
-            result = subprocess.run(
-                ["kubectl", "get", "job", job_name, "-n", namespace, "-o", "json"],
-                capture_output=True,
-                text=True,
-                timeout=min(30, remaining),
-            )
-        except subprocess.TimeoutExpired:
-            return False, f"Timed out retrieving status for Job {job_name}."
-        if result.returncode != 0:
-            return False, (
-                result.stderr or result.stdout or "Failed to retrieve Job status"
-            ).strip()
-        conditions = json.loads(result.stdout).get("status", {}).get("conditions", [])
-        for condition in conditions:
-            if condition.get("status") != "True":
-                continue
-            if condition.get("type") in {"Failed", "FailureTarget"}:
-                return False, (
-                    f"{condition.get('reason', 'Job failed')}: {condition.get('message', '')}"
-                ).strip()
-            if condition.get("type") == "Complete":
-                return True, ""
-        time.sleep(min(2, max(0, deadline - time.monotonic())))
-    return False, f"Timed out waiting for Job {job_name} after {timeout_sec}s."
 
 
 def run_example_in_cluster(
@@ -123,7 +90,44 @@ spec:
         err = (apply_result.stderr or "").strip() or (apply_result.stdout or "").strip()
         return False, "", f"Failed to create Job: {err or apply_result.returncode}"
 
-    success, wait_error = _wait_for_job(job_name, namespace, timeout_sec)
+    wait_result = subprocess.run(
+        [
+            "kubectl",
+            "wait",
+            "--for=condition=complete",
+            f"job/{job_name}",
+            "-n",
+            namespace,
+            f"--timeout={timeout_sec}s",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec + 30,
+    )
+    wait_stderr = (wait_result.stderr or "").strip()
+    if wait_result.returncode != 0:
+        succeeded = False
+        failed = True
+    else:
+        result = subprocess.run(
+            [
+                "kubectl",
+                "get",
+                "job",
+                job_name,
+                "-n",
+                namespace,
+                "-o",
+                "jsonpath={.status.succeeded},{.status.failed}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out = (result.stdout or "").strip() if result.returncode == 0 else "0,0"
+        parts = out.split(",")
+        succeeded = (parts[0] or "0") == "1"
+        failed = (parts[1] or "0") != "0"
 
     # Get logs from the Job pod
     pod_result = subprocess.run(
@@ -186,8 +190,8 @@ spec:
         timeout=15,
     )
     job_desc = desc_result.stdout or ""
-    if wait_error:
-        job_desc = f"--- Job wait ---\n{wait_error}\n\n{job_desc}"
+    if wait_stderr:
+        job_desc = f"--- kubectl wait stderr ---\n{wait_stderr}\n\n{job_desc}"
     if pod_name:
         pod_desc_result = subprocess.run(
             ["kubectl", "describe", "pod", pod_name, "-n", namespace],
@@ -223,4 +227,5 @@ spec:
         timeout=30,
     )
 
+    success = succeeded and not failed
     return success, logs, job_desc
