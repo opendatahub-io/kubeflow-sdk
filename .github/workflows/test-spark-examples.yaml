@@ -11,6 +11,9 @@ concurrency:
 jobs:
   example-validation:
     runs-on: ubuntu-latest
+    env:
+      # Keep the controller source and Helm chart on the same release.
+      SPARK_OPERATOR_VERSION: "2.6.0"
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +55,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: kubeflow/spark-operator
+          ref: v${{ env.SPARK_OPERATOR_VERSION }}
           path: spark-operator
           fetch-depth: 1
 
