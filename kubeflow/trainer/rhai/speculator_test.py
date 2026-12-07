@@ -1733,6 +1733,8 @@ def test_apply_speculator_sidecar_overrides():
     assert env_dict["SPECULATOR_GPU_MEM_UTIL"] == "0.85"
     assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "1"
     assert env_dict["SPECULATOR_TARGET_LAYER_IDS"] == "2,18,33,35"
+    assert env_dict["SPECULATOR_AUX_LAYER_KEY"] == "eagle_aux_hidden_state_layer_ids"
+    assert "SPECULATOR_MAX_MODEL_LEN" not in env_dict
     assert "command" not in sidecar
     assert "args" not in sidecar
     assert "SPECULATOR_VLLM_SPECULATIVE_CONFIG" not in env_dict
@@ -1741,6 +1743,37 @@ def test_apply_speculator_sidecar_overrides():
     assert sidecar["volumeMounts"][0]["mountPath"] == "/mnt/kubeflow-checkpoints"
 
     assert sidecar["resources"]["limits"]["nvidia.com/gpu"] == "1"
+
+    print("test execution complete")
+
+
+def test_apply_speculator_sidecar_overrides_dflash_and_max_model_len():
+    """SPECULATOR_AUX_LAYER_KEY and SPECULATOR_MAX_MODEL_LEN hooks for a patched CTR."""
+    print("Executing test: apply_speculator_sidecar_overrides DFlash + max_model_len")
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="pvc://shared/models/Qwen3-8B",
+        mode=SpeculatorMode.DATA_ONLY,
+        speculator_type=SpeculatorType.DFLASH,
+        training_resources={"nvidia.com/gpu": 1},
+        dataset_name="ultrachat",
+        output_dir="pvc://shared/speculator/run1",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 18, 33, 35],
+            vllm_speculative_config=VLLMSpeculativeConfig(max_model_len=2048),
+        ),
+    )
+
+    result = apply_speculator_sidecar_overrides(trainer, [])
+    pod_spec = result[0]["trainingRuntimeSpec"]["template"]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]
+    sidecar = pod_spec["initContainers"][0]
+    env_dict = {e["name"]: e["value"] for e in sidecar["env"]}
+
+    assert env_dict["SPECULATOR_AUX_LAYER_KEY"] == "aux_hidden_state_layer_ids"
+    assert env_dict["SPECULATOR_MAX_MODEL_LEN"] == "2048"
 
     print("test execution complete")
 

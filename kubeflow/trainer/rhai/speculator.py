@@ -2013,6 +2013,11 @@ def apply_speculator_sidecar_overrides(
 
     vllm_gpu_count = int((trainer.vllm_resources or {}).get("nvidia.com/gpu", 1))
 
+    aux_layer_key = _AUX_LAYER_CONFIG_KEY[trainer.speculator_type]
+    max_model_len = (
+        cfg.vllm_speculative_config.max_model_len if cfg.vllm_speculative_config else None
+    )
+
     sidecar_env = [
         {"name": "SPECULATOR_VERIFIER_MODEL", "value": resolved_verifier},
         {"name": "SPECULATOR_HS_PATH", "value": hs_path},
@@ -2022,10 +2027,17 @@ def apply_speculator_sidecar_overrides(
         },
         {"name": "SPECULATOR_VLLM_GPU_COUNT", "value": str(vllm_gpu_count)},
         {"name": "SPECULATOR_TARGET_LAYER_IDS", "value": layer_ids_str},
+        # Consumed by a CTR script parametrized to read these two hooks instead of
+        # hardcoding the Eagle3 key / omitting --max-model-len. Only takes effect
+        # against a CTR that actually reads them (e.g. a patched
+        # dev-speculator-data-extract-cuda); the default vllm-extract-cuda CTR
+        # ignores unknown env vars, so this is a no-op there.
+        {"name": "SPECULATOR_AUX_LAYER_KEY", "value": aux_layer_key},
     ]
+    if max_model_len is not None:
+        sidecar_env.append({"name": "SPECULATOR_MAX_MODEL_LEN", "value": str(max_model_len)})
 
     if cfg.vllm_speculative_config is not None:
-        aux_layer_key = _AUX_LAYER_CONFIG_KEY[trainer.speculator_type]
         speculative_config: dict[str, Any] = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
