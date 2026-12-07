@@ -39,6 +39,8 @@ from kubeflow.trainer.rhai.constants import (
     ANNOTATION_PROGRESSION_TRACKING,
     CHECKPOINT_MOUNT_PATH,
     CHECKPOINT_VOLUME_NAME,
+    SHUTDOWN_GRACE_BUFFER_SECONDS,
+    TORCH_ELASTIC_SHUTDOWN_TIMEOUT_ENV,
 )
 from kubeflow.trainer.types import types
 
@@ -165,8 +167,16 @@ def test_s3_credentials_and_annotation_overrides_with_deadline(
         name="checkpoint-connection", namespace="sync-test"
     )
     env = body["spec"]["trainer"]["env"]
-    assert {entry["name"] for entry in env} == {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
+    assert {entry["name"] for entry in env} == {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        TORCH_ELASTIC_SHUTDOWN_TIMEOUT_ENV,
+    }
     for entry in env:
+        if entry["name"] == TORCH_ELASTIC_SHUTDOWN_TIMEOUT_ENV:
+            assert entry["value"] == str(trainer.shutdown_timeout_seconds)
+            assert "valueFrom" not in entry
+            continue
         assert entry["valueFrom"]["secretKeyRef"] == {
             "name": "checkpoint-connection",
             "key": entry["name"],
@@ -176,6 +186,9 @@ def test_s3_credentials_and_annotation_overrides_with_deadline(
         "replicatedJobs"
     ][0]["template"]["spec"]["template"]["spec"]
     assert pod["volumes"] == [{"name": CHECKPOINT_VOLUME_NAME, "emptyDir": {}}]
+    assert pod["terminationGracePeriodSeconds"] == (
+        trainer.shutdown_timeout_seconds + SHUTDOWN_GRACE_BUFFER_SECONDS
+    )
 
 
 def test_custom_trainer_validation_stays_separate(
