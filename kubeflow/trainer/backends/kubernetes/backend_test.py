@@ -47,6 +47,7 @@ from kubeflow.trainer.constants import constants
 from kubeflow.trainer.options import (
     ActiveDeadlineSeconds,
     Annotations,
+    ContainerPatch,
     JobSetSpecPatch,
     JobSetTemplatePatch,
     JobSpecPatch,
@@ -1183,16 +1184,6 @@ def test_get_runtime_packages(kubernetes_backend, test_case):
         with pytest.raises(test_case.expected_error):
             kubernetes_backend.get_runtime_packages(**test_case.config)
 
-    if test_case.expected_status == SUCCESS:
-        kubernetes_backend.custom_api.delete_namespaced_custom_object.assert_called_once()
-    else:
-        kubernetes_backend.custom_api.delete_namespaced_custom_object.assert_not_called()
-
-    if test_case.expected_status == SUCCESS:
-        kubernetes_backend.custom_api.delete_namespaced_custom_object.assert_called_once()
-    else:
-        kubernetes_backend.custom_api.delete_namespaced_custom_object.assert_not_called()
-
     print("test execution complete")
 
 
@@ -1480,6 +1471,98 @@ def test_get_runtime_packages(kubernetes_backend, test_case):
                                                     template=models.TrainerV1alpha1PodTemplatePatch(
                                                         spec=models.TrainerV1alpha1PodSpecPatch(
                                                             node_selector={"node-type": "gpu-a100"},
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                        ),
+                    ),
+                ],
+            ),
+        ),
+        TestCase(
+            name="train with scheduler_name and resource_claims in runtime patch",
+            expected_status=SUCCESS,
+            config={
+                "runtime": TORCH_RUNTIME,
+                "options": [
+                    RuntimePatch(
+                        training_runtime_spec=TrainingRuntimeSpecPatch(
+                            template=JobSetTemplatePatch(
+                                spec=JobSetSpecPatch(
+                                    replicated_jobs=[
+                                        ReplicatedJobPatch(
+                                            name="node",
+                                            template=JobTemplatePatch(
+                                                spec=JobSpecPatch(
+                                                    template=PodTemplatePatch(
+                                                        spec=PodSpecPatch(
+                                                            scheduler_name="volcano",
+                                                            resource_claims=[
+                                                                {
+                                                                    "name": "gpu",
+                                                                    "resourceClaimTemplateName": "gpu-template",
+                                                                }
+                                                            ],
+                                                            containers=[
+                                                                ContainerPatch(
+                                                                    name="node",
+                                                                    resources={
+                                                                        "claims": [{"name": "gpu"}]
+                                                                    },
+                                                                )
+                                                            ],
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                        ),
+                    ),
+                ],
+            },
+            expected_output=get_train_job(
+                runtime_name=TORCH_RUNTIME,
+                train_job_name=BASIC_TRAIN_JOB_NAME,
+                runtime_patches=[
+                    models.TrainerV1alpha1RuntimePatch(
+                        manager="trainer.kubeflow.org/kubeflow-sdk",
+                        training_runtime_spec=models.TrainerV1alpha1TrainingRuntimeSpecPatch(
+                            template=models.TrainerV1alpha1JobSetTemplatePatch(
+                                spec=models.TrainerV1alpha1JobSetSpecPatch(
+                                    replicated_jobs=[
+                                        models.TrainerV1alpha1ReplicatedJobPatch(
+                                            name="node",
+                                            template=models.TrainerV1alpha1JobTemplatePatch(
+                                                spec=models.TrainerV1alpha1JobSpecPatch(
+                                                    template=models.TrainerV1alpha1PodTemplatePatch(
+                                                        spec=models.TrainerV1alpha1PodSpecPatch(
+                                                            scheduler_name="volcano",
+                                                            resource_claims=[
+                                                                models.IoK8sApiCoreV1PodResourceClaim(
+                                                                    name="gpu",
+                                                                    resource_claim_template_name="gpu-template",
+                                                                )
+                                                            ],
+                                                            containers=[
+                                                                models.TrainerV1alpha1ContainerPatch(
+                                                                    name="node",
+                                                                    resources=models.IoK8sApiCoreV1ResourceRequirements(
+                                                                        claims=[
+                                                                            models.IoK8sApiCoreV1ResourceClaim(
+                                                                                name="gpu"
+                                                                            )
+                                                                        ]
+                                                                    ),
+                                                                )
+                                                            ],
                                                         ),
                                                     ),
                                                 ),

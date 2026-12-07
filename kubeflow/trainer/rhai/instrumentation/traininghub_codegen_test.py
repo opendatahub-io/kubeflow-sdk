@@ -18,11 +18,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.rhai.instrumentation.traininghub_codegen import (
     _get_command_from_runtime,
     _render_algorithm_wrapper,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 
 
 class TestRenderAlgorithmWrapper:

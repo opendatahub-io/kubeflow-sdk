@@ -19,6 +19,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from kubeflow.test.common import SUCCESS, TestCase
 from kubeflow.trainer.backends.localprocess.job import LocalJob
 from kubeflow.trainer.backends.localprocess.types import (
     LocalBackendJobs,
@@ -26,7 +27,6 @@ from kubeflow.trainer.backends.localprocess.types import (
     LocalProcessBackendConfig,
     LocalRuntimeTrainer,
 )
-from kubeflow.trainer.test.common import SUCCESS, TestCase
 from kubeflow.trainer.types import types
 
 

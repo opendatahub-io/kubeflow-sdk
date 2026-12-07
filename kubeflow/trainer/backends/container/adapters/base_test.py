@@ -18,10 +18,10 @@ from collections.abc import Iterator
 
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.backends.container.adapters.base import (
     BaseContainerClientAdapter,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 
 
 class CompleteAdapter(BaseContainerClientAdapter):

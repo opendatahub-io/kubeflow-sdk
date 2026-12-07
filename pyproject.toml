@@ -29,7 +29,7 @@ dependencies = [
   "kubernetes>=27.2.0,<36.0.0",       # 36.0.0 has multiple regressions; see kubernetes-client/python#2592, #2596
   "pydantic>=2.10.0",
   "requests>=2.25.0",
-  "kubeflow-trainer-api==2.3.0",
+  "kubeflow-trainer-api>=2.4.0,<2.5",
   "kubeflow-katib-api>=0.19.0,<0.20",
   "structlog>=24.1.0",
 ]
@@ -46,8 +46,8 @@ spark = [
   # Match major.minor of pyspark-client to Spark constants declared in kubeflow.spark.backends.kubernetes.constants
   # Ensure pyspark-client and the spark image align with the Spark version used in the Spark operator image
   # https://github.com/kubeflow/spark-operator/blob/master/Dockerfile#L17
-  "pyspark-client==4.0.4",
-  "kubeflow-spark-api>=2.4.0,<2.5",
+  "pyspark-client==4.2.1",
+  "kubeflow-spark-api>=2.6.0,<2.7",
 ]
 hub = ["model-registry>=0.3.14,<0.4"]
 pipelines = ["kfp[kubernetes]>=2.17.0,<2.18"]
@@ -87,10 +87,10 @@ path = "kubeflow/__init__.py"
 
 [tool.uv]
 package = true
-# Development uses the matching ODH Trainer snapshot. Other API overrides track upstream.
-# These overrides are not part of the published wheel metadata.
+# Development uses the matching ODH Trainer snapshot (the trainer RHOAI ships).
+# Other API overrides track upstream. These overrides are not part of the published wheel metadata.
 override-dependencies = [
-  "kubeflow-trainer-api @ git+https://github.com/opendatahub-io/trainer.git@24c87a6591d04a247b7408d19cddda6bd434c842#subdirectory=api/python_api",
+  "kubeflow-trainer-api @ git+https://github.com/opendatahub-io/trainer.git@1b7f30efe9c556b623ffa346ce8a78152a1e1371#subdirectory=api/python_api",
   "kubeflow-katib-api @ git+https://github.com/kubeflow/katib.git@master#subdirectory=api/python_api",
   "kubeflow-spark-api @ git+https://github.com/kubeflow/spark-operator.git@master#subdirectory=api/python_api",
 ]

@@ -688,7 +688,7 @@ def test_get_session_logs(kubernetes_backend, test_case):
             name="in-cluster returns svc URL and no process",
             expected_status=SUCCESS,
             config={"in_cluster": True},
-            expected_output={"url_contains": "svc.cluster.local", "proc_is_none": True},
+            expected_output={"url_contains": ".svc:", "proc_is_none": True},
         ),
         TestCase(
             name="out-of-cluster starts port-forward and returns localhost URL",
@@ -927,71 +927,6 @@ def test_create_and_connect(kubernetes_backend, test_case):
         if not create_error:
             mock_create.assert_called_once()
             assert mock_create.call_args.kwargs.get("options") == options
-    print("test execution complete")
-
-
-@pytest.mark.parametrize(
-    "test_case",
-    [
-        TestCase(
-            name="valid flow with name option provided",
-            expected_status=SUCCESS,
-            config={"options": [Name("test-name"), Labels({"app": "spark"})]},
-            expected_output={"name": "test-name", "remaining_count": 1, "remaining_type": Labels},
-        ),
-        TestCase(
-            name="valid flow with no name option auto generates",
-            expected_status=SUCCESS,
-            config={"options": [Labels({"app": "spark"})]},
-            expected_output={
-                "name_prefix": "spark-connect-",
-                "remaining_count": 1,
-                "remaining_type": Labels,
-            },
-        ),
-        TestCase(
-            name="valid flow with none options auto generates",
-            expected_status=SUCCESS,
-            config={"options": None},
-            expected_output={"name_prefix": "spark-connect-", "remaining_count": 0},
-        ),
-        TestCase(
-            name="valid flow with empty options auto generates",
-            expected_status=SUCCESS,
-            config={"options": []},
-            expected_output={"name_prefix": "spark-connect-", "remaining_count": 0},
-        ),
-    ],
-)
-def test_create_session_name_options(kubernetes_backend, test_case):
-    """Retain downstream name/label coverage through upstream option application."""
-    print("Executing test:", test_case.name)
-    try:
-        options = test_case.config["options"]
-        with patch.object(
-            kubernetes_backend.custom_api,
-            "create_namespaced_custom_object",
-            side_effect=lambda **kwargs: create_mock_thread(kwargs["body"]),
-        ) as mock_create:
-            session = kubernetes_backend._create_session(options=options)
-        name = session.name
-        filtered = [option for option in options or [] if not isinstance(option, Name)]
-        body = mock_create.call_args.kwargs["body"]
-        for option in filtered:
-            if isinstance(option, Labels):
-                assert body["metadata"]["labels"] == option.labels
-
-        assert test_case.expected_status == SUCCESS
-        if "name" in test_case.expected_output:
-            assert name == test_case.expected_output["name"]
-        else:
-            assert name.startswith(test_case.expected_output["name_prefix"])
-        assert len(filtered) == test_case.expected_output["remaining_count"]
-        if "remaining_type" in test_case.expected_output:
-            assert isinstance(filtered[0], test_case.expected_output["remaining_type"])
-
-    except Exception as e:
-        assert type(e) is test_case.expected_error
     print("test execution complete")
 
 

@@ -317,8 +317,8 @@ revision = 2
 requires-python = ">=3.10"
 
 [[package]]
-name = "kubernetes"
-version = "35.0.0"
+name = "httpx"
+version = "0.28.1"
 source = {{ registry = "https://pypi.org/simple" }}
 
 [[package]]
@@ -353,7 +353,7 @@ source = {{ registry = "https://pypi.org/simple" }}
 [project]
 name = "testpkg"
 dependencies = [
-  "kubernetes>=27.2.0",
+  "httpx>=0.27.0",
   "pydantic>=2.10.0",
   "kubeflow-trainer-api>=2.0.0",
   "kubeflow-katib-api>=0.19.0",
@@ -407,11 +407,32 @@ dev = [
         exit_code, updated, stdout, _ = self._run_pin(self.PYPROJECT_BASIC, lock)
 
         assert exit_code == 0
-        assert '"kubernetes==35.0.0"' in updated
+        assert '"httpx==0.28.1"' in updated
         assert '"pydantic==2.12.5"' in updated
         assert '"kubeflow-trainer-api==2.1.0"' in updated
         assert '"kubeflow-katib-api==0.19.0"' in updated
         assert "Pinned" in stdout
+
+    def test_unpinned_packages_keep_ranges(self):
+        """kubernetes and requests keep their ranges; other deps pin."""
+        pyproject = """\
+[project]
+name = "testpkg"
+dependencies = [
+  "httpx>=0.27.0",
+  "kubernetes>=27.2.0,<36.0.0",
+  "requests>=2.25.0",
+]
+"""
+        lock = self.LOCK_TEMPLATE.format(extra_packages="")
+        exit_code, updated, stdout, _ = self._run_pin(pyproject, lock)
+
+        assert exit_code == 0
+        assert '"httpx==0.28.1"' in updated
+        assert '"kubernetes>=27.2.0,<36.0.0"' in updated
+        assert '"requests>=2.25.0"' in updated
+        assert "kubernetes==" not in updated
+        assert "requests==" not in updated
 
     def test_optional_dependencies_pinned(self):
         """Optional dependencies get == pinned."""
@@ -429,14 +450,14 @@ dev = [
 [project]
 name = "testpkg"
 dependencies = [
-  "kubernetes==35.0.0",
+  "httpx==0.28.1",
 ]
 """
         lock = self.LOCK_TEMPLATE.format(extra_packages="")
         exit_code, updated, stdout, _ = self._run_pin(pyproject, lock)
 
         assert exit_code == 0
-        assert '"kubernetes==35.0.0"' in updated
+        assert '"httpx==0.28.1"' in updated
         assert "already pinned" in stdout.lower()
 
     def test_multi_version_resolution(self):
@@ -511,14 +532,14 @@ dependencies = [
 [project]
 name = "testpkg"
 dependencies = [
-  "kubernetes>=27.2.0; python_version >= '3.11'",
+  "httpx>=0.27.0; python_version >= '3.11'",
 ]
 """
         lock = self.LOCK_TEMPLATE.format(extra_packages="")
         exit_code, updated, _, _ = self._run_pin(pyproject, lock)
 
         assert exit_code == 0
-        assert "\"kubernetes==35.0.0; python_version >= '3.11'\"" in updated
+        assert "\"httpx==0.28.1; python_version >= '3.11'\"" in updated
 
     def test_missing_dependency_fails(self):
         """Missing dependency in lock file causes exit code 1."""
@@ -552,7 +573,7 @@ dependencies = [
 name = "testpkg"
 dependencies = [
   # Core Kubernetes client
-  "kubernetes>=27.2.0",
+  "httpx>=0.27.0",
 ]
 """
         lock = self.LOCK_TEMPLATE.format(extra_packages="")
@@ -560,28 +581,28 @@ dependencies = [
 
         assert exit_code == 0
         assert "# Core Kubernetes client" in updated
-        assert '"kubernetes==35.0.0"' in updated
+        assert '"httpx==0.28.1"' in updated
 
     def test_extras_preserved(self):
         """Package extras like [security] are preserved."""
         extra = """\
 [[package]]
-name = "requests"
-version = "2.31.0"
+name = "httpx"
+version = "0.28.1"
 source = { registry = "https://pypi.org/simple" }
 """
         pyproject = """\
 [project]
 name = "testpkg"
 dependencies = [
-  "requests[security]>=2.28.0",
+  "httpx[socks]>=0.27.0",
 ]
 """
         lock = self.LOCK_TEMPLATE.format(extra_packages=extra)
         exit_code, updated, _, _ = self._run_pin(pyproject, lock)
 
         assert exit_code == 0
-        assert '"requests[security]==2.31.0"' in updated
+        assert '"httpx[socks]==0.28.1"' in updated
 
 
 if __name__ == "__main__":

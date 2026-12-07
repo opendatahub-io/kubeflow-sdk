@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.backends.localprocess import constants as local_exec_constants
 from kubeflow.trainer.backends.localprocess.types import LocalRuntimeTrainer
 from kubeflow.trainer.backends.localprocess.utils import (
@@ -30,7 +31,6 @@ from kubeflow.trainer.backends.localprocess.utils import (
     get_local_train_job_script,
 )
 from kubeflow.trainer.constants import constants
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.types import types
 
 

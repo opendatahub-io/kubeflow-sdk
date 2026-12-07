@@ -23,7 +23,7 @@ from kubeflow.optimizer.types.algorithm_types import (
     RandomSearch,
     algorithm_to_katib_spec,
 )
-from kubeflow.trainer.test.common import SUCCESS, TestCase
+from kubeflow.test.common import SUCCESS, TestCase
 
 
 @pytest.mark.parametrize(

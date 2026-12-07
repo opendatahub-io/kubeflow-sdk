@@ -34,7 +34,7 @@ from kubeflow.optimizer.types.search_types import (
     ContinuousSearchSpace,
     Distribution as SearchDistribution,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.types.types import Runtime, RuntimeKind, RuntimeTrainer, TrainerType, TrainJob
 
 # --- Direction enum ---

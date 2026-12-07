@@ -16,7 +16,7 @@
 
 import pytest
 
-from kubeflow.trainer.test.common import SUCCESS, TestCase
+from kubeflow.test.common import SUCCESS, TestCase
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@ import re
 
 import pytest
 
+from kubeflow.test.common import SUCCESS, TestCase
 from kubeflow.trainer.rhai.constants import (
     ANNOTATION_METRICS_POLL_INTERVAL,
     ANNOTATION_METRICS_PORT,
@@ -31,7 +32,6 @@ from kubeflow.trainer.rhai.constants import (
     PVC_URI_SCHEME,
     S3_URI_SCHEME,
 )
-from kubeflow.trainer.test.common import SUCCESS, TestCase
 
 
 @pytest.mark.parametrize(
