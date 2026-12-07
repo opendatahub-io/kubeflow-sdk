@@ -2920,3 +2920,87 @@ def test_online_script_wires_render_endpoint():
     assert "max_samples, vllm_base" in script
 
     print("test execution complete")
+
+
+def test_train_only_script_patches_dflash_fc_dim():
+    """Test TRAIN_ONLY script rebuilds DFlash's self.fc with the correct input width.
+
+    Works around a speculators bug (present identically in both Eagle3 and
+    DFlash): self.fc is sized off len(target_layer_ids) (all 4), but the
+    collated hidden_states it receives only concatenate the 3 input aux layers
+    (the 4th target_layer_id is reserved for the distillation target, never
+    concatenated into hidden_states).
+    """
+    print("Executing test: TRAIN_ONLY script patches DFlash fc dim")
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        speculator_type=SpeculatorType.DFLASH,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 36]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size" in (
+        script
+    )
+    assert "model.fc = torch.nn.Linear(" in script
+
+    print("test execution complete")
+
+
+def test_train_only_script_patches_eagle3_fc_dim():
+    """Test TRAIN_ONLY script also patches Eagle3's self.fc, not just DFlash's.
+
+    Eagle3's self.fc has the identical sizing bug: speculators builds it off
+    len(eagle_aux_hidden_state_layer_ids) (all 4) while ArrowDataset's collated
+    hidden_states only ever concatenate 3 input layers, for both architectures.
+    """
+    print("Executing test: TRAIN_ONLY script patches Eagle3 fc dim")
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        speculator_type=SpeculatorType.EAGLE3,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "model.fc = torch.nn.Linear(" in script
+
+    print("test execution complete")
+
+
+def test_data_only_script_does_not_patch_dflash_fc_dim():
+    """Test DATA_ONLY script, which never builds a model, has no fc-dim patch."""
+    print("Executing test: DATA_ONLY script has no DFlash fc-dim patch")
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.DATA_ONLY,
+        speculator_type=SpeculatorType.DFLASH,
+        vllm_resources={"nvidia.com/gpu": 1},
+        training_resources={"nvidia.com/gpu": 1},
+        dataset_name="ultrachat",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 36]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "model.fc = torch.nn.Linear(" not in script
+
+    print("test execution complete")

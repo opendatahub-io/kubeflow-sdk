@@ -937,6 +937,21 @@ def _setup_speculator_model(
     model_class = SpeculatorModel.registry[speculator_type]
     model = model_class.from_training_args(verifier_config, **from_training_kwargs)
 
+    if target_layer_ids is not None:
+        # speculators sizes both Eagle3's and DFlash's self.fc off
+        # len(target_layer_ids) (all 4: 3 input aux layers + 1 reserved for the
+        # distillation target), but the collated hidden_states ArrowDataset
+        # actually produces only concatenate the 3 input layers for both
+        # architectures. Rebuild fc with the correct width; only when the
+        # mismatch is actually present, so a future speculators fix is a no-op.
+        correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size
+        if model.fc.in_features != correct_in_features:
+            model.fc = torch.nn.Linear(
+                correct_in_features,
+                verifier_config.hidden_size,
+                bias=False,
+            ).to(dtype=model.fc.weight.dtype)
+
     return model, verifier_config
 
 
