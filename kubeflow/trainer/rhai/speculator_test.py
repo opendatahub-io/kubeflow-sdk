@@ -699,7 +699,7 @@ def test_training_script_distributed_batch_sampler():
 
     assert "_speculator_train_only" in script
     assert "MultipackDistributedBatchSamplerV2" in script
-    assert "init_process_group" in script
+    assert "maybe_setup_distributed" in script
 
     print("test execution complete")
 
@@ -2320,7 +2320,7 @@ def test_online_script_uses_on_missing_generate():
 
     assert 'on_missing="generate"' in val_dataset_block
     assert "DistributedSampler" in script
-    assert "split_ratio=-0.1" in val_dataset_block
+    assert 'split="val"' in val_dataset_block
     assert "val_sampler = DistributedSampler(" in val_sampler_block
     assert "shuffle=False" in val_sampler_block
     assert "val_loader = DataLoader(" in script
@@ -2413,7 +2413,7 @@ def test_online_script_contains_model_setup():
 
     script = _render_speculator_training_script(trainer)
 
-    assert "Eagle3DraftModel" in script
+    assert "SpeculatorModel" in script
     assert "build_vocab_mappings_from_distribution" in script
     assert "AutoConfig" in script
     assert "Trainer" in script

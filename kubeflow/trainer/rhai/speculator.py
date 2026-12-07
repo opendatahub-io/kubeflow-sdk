@@ -71,6 +71,13 @@ class SpeculatorType(Enum):
 
 _SUPPORTED_DTYPES = {"bfloat16", "float16", "float32"}
 
+# Aux-hidden-state config key name, by speculator_type. Used to build the vLLM
+# sidecar's draft_model_config.hf_config for hidden-state extraction.
+_AUX_LAYER_CONFIG_KEY = {
+    SpeculatorType.EAGLE3: "eagle_aux_hidden_state_layer_ids",
+    SpeculatorType.DFLASH: "aux_hidden_state_layer_ids",
+}
+
 
 @dataclass(init=False)
 class VLLMSpeculativeConfig:
@@ -154,7 +161,7 @@ def _merge_speculative_config(defaults: dict[str, Any], overrides: dict[str, Any
             defaults[name] = value
 
 
-@dataclass
+@dataclass(init=False)
 class SpeculatorConfig:
     """Advanced configuration for speculator training.
 
@@ -185,26 +192,75 @@ class SpeculatorConfig:
         from_pretrained: Path to a pretrained draft model to resume training from.
         vllm_speculative_config: vLLM speculative-decoding overrides for the managed sidecar.
             This is separate from the speculator's training and data-generation settings.
+        **kwargs: Raw architecture-specific training-config passthrough attributes (for
+            example DFlash's ``block_size``, ``max_anchors``, ``mask_token_id``,
+            ``sliding_window_non_causal``), without an SDK support or compatibility
+            guarantee. Forwarded as-is to the speculators training call.
     """
 
-    num_layers: int = 1
-    ttt_steps: int = 3
-    norm_before_residual: bool = True
-    norm_before_fc: bool = False
-    embed_requires_grad: bool = False
-    hidden_states_dtype: str = "bfloat16"
-    scheduler_type: str = "linear"
-    scheduler_warmup_steps: int | None = None
-    scheduler_total_steps: int | None = None
-    scheduler_num_cosine_cycles: float = 0.5
-    checkpoint_freq: float = 1.0
-    save_best: bool = False
-    log_freq: int = 1
-    resume_from_checkpoint: bool = False
-    datagen_concurrency: int = 4
-    target_layer_ids: list[int] | None = None
-    from_pretrained: str | None = None
-    vllm_speculative_config: VLLMSpeculativeConfig | None = None
+    num_layers: int
+    ttt_steps: int
+    norm_before_residual: bool
+    norm_before_fc: bool
+    embed_requires_grad: bool
+    hidden_states_dtype: str
+    scheduler_type: str
+    scheduler_warmup_steps: int | None
+    scheduler_total_steps: int | None
+    scheduler_num_cosine_cycles: float
+    checkpoint_freq: float
+    save_best: bool
+    log_freq: int
+    resume_from_checkpoint: bool
+    datagen_concurrency: int
+    target_layer_ids: list[int] | None
+    from_pretrained: str | None
+    vllm_speculative_config: VLLMSpeculativeConfig | None
+    _kwargs: dict[str, Any] = field(repr=False)
+
+    def __init__(
+        self,
+        *,
+        num_layers: int = 1,
+        ttt_steps: int = 3,
+        norm_before_residual: bool = True,
+        norm_before_fc: bool = False,
+        embed_requires_grad: bool = False,
+        hidden_states_dtype: str = "bfloat16",
+        scheduler_type: str = "linear",
+        scheduler_warmup_steps: int | None = None,
+        scheduler_total_steps: int | None = None,
+        scheduler_num_cosine_cycles: float = 0.5,
+        checkpoint_freq: float = 1.0,
+        save_best: bool = False,
+        log_freq: int = 1,
+        resume_from_checkpoint: bool = False,
+        datagen_concurrency: int = 4,
+        target_layer_ids: list[int] | None = None,
+        from_pretrained: str | None = None,
+        vllm_speculative_config: VLLMSpeculativeConfig | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.num_layers = num_layers
+        self.ttt_steps = ttt_steps
+        self.norm_before_residual = norm_before_residual
+        self.norm_before_fc = norm_before_fc
+        self.embed_requires_grad = embed_requires_grad
+        self.hidden_states_dtype = hidden_states_dtype
+        self.scheduler_type = scheduler_type
+        self.scheduler_warmup_steps = scheduler_warmup_steps
+        self.scheduler_total_steps = scheduler_total_steps
+        self.scheduler_num_cosine_cycles = scheduler_num_cosine_cycles
+        self.checkpoint_freq = checkpoint_freq
+        self.save_best = save_best
+        self.log_freq = log_freq
+        self.resume_from_checkpoint = resume_from_checkpoint
+        self.datagen_concurrency = datagen_concurrency
+        self.target_layer_ids = target_layer_ids
+        self.from_pretrained = from_pretrained
+        self.vllm_speculative_config = vllm_speculative_config
+        self._kwargs = kwargs
+        self.__post_init__()
 
     def __post_init__(self) -> None:
         """Validate the nested vLLM configuration."""
@@ -317,10 +373,12 @@ class SpeculativeDecodingTrainer:
                 f"Currently supported modes: {', '.join(m.value for m in supported_modes)}."
             )
 
-        if self.speculator_type != SpeculatorType.EAGLE3:
+        _supported_speculator_types = {SpeculatorType.EAGLE3, SpeculatorType.DFLASH}
+        if self.speculator_type not in _supported_speculator_types:
             raise NotImplementedError(
                 f"Speculator type '{self.speculator_type.value}' is not yet supported. "
-                f"Currently only '{SpeculatorType.EAGLE3.value}' is supported."
+                f"Currently supported types: "
+                f"{', '.join(t.value for t in _supported_speculator_types)}."
             )
 
         _uses_external_vllm = self.vllm_endpoint is not None
@@ -705,7 +763,8 @@ class SpeculativeDecodingTrainer:
             raise ValueError(
                 f"config.target_layer_ids must have exactly 4 layers, "
                 f"got {len(cfg.target_layer_ids)}: {cfg.target_layer_ids}. "
-                f"Eagle3 training requires 4 layers (3 as input + 1 for target distribution)."
+                f"{self.speculator_type.value} training requires 4 layers "
+                f"(3 as input + 1 for target distribution)."
             )
 
 
@@ -785,7 +844,8 @@ def _preprocess_dataset(
     return len(dataset)
 
 
-def _setup_eagle3_model(
+def _setup_speculator_model(
+    speculator_type: str,
     verifier_model: str,
     data_path: str,
     draft_vocab_size: int | None = None,
@@ -797,8 +857,15 @@ def _setup_eagle3_model(
     target_layer_ids: list[int] | None = None,
     is_distributed: bool = False,
     rank: int = 0,
+    **architecture_kwargs,
 ):
-    """Build Eagle3 draft model with vocab mappings. Shared helper injected via inspect.getsource().
+    """Build a draft model with vocab mappings. Shared helper injected via inspect.getsource().
+
+    Resolves the model class from speculators' own ``SpeculatorModel.registry`` by
+    ``speculator_type``, so adding a new architecture does not require a new setup
+    function here -- only the extra, architecture-specific keyword arguments (passed
+    through ``architecture_kwargs``, e.g. DFlash's ``block_size``) need to come from
+    the caller.
 
     This function is NOT called directly in the SDK. It is extracted as source
     code and injected into the script that runs inside the container.
@@ -810,7 +877,7 @@ def _setup_eagle3_model(
     from pathlib import Path
 
     import numpy as np
-    from speculators.models.eagle3.core import Eagle3DraftModel
+    from speculators.model import SpeculatorModel
     from speculators.train.vocab_mapping import build_vocab_mappings_from_distribution
     import torch
     from transformers import AutoConfig
@@ -857,10 +924,12 @@ def _setup_eagle3_model(
         "verifier_name_or_path": verifier_model,
         "d2t": d2t,
         "t2d": t2d,
+        **architecture_kwargs,
     }
     if target_layer_ids is not None:
         from_training_kwargs["target_layer_ids"] = target_layer_ids
-    model = Eagle3DraftModel.from_training_args(verifier_config, **from_training_kwargs)
+    model_class = SpeculatorModel.registry[speculator_type]
+    model = model_class.from_training_args(verifier_config, **from_training_kwargs)
 
     return model, verifier_config
 
@@ -869,8 +938,9 @@ def _update_draft_config_for_inference(
     save_path: str,
     target_hidden_size: int,
     rank: int = 0,
+    speculator_type: str = "eagle3",
 ) -> None:
-    """Make saved Eagle3 draft configs inference-compatible (rank 0 only).
+    """Make saved draft configs inference-compatible (rank 0 only).
 
     Training uses 4 target layers (3 input + 1 for the target distribution),
     but inference expects 3. For every draft config.json under save_path, trim
@@ -889,6 +959,8 @@ def _update_draft_config_for_inference(
         save_path: Root directory containing saved checkpoints.
         target_hidden_size: Hidden size of verifier model's target layers.
         rank: Distributed training rank (default: 0).
+        speculator_type: Draft model architecture; selects the aux-hidden-state
+            config key name to patch (default: "eagle3").
     """
     import json
     import os
@@ -897,7 +969,10 @@ def _update_draft_config_for_inference(
     if rank != 0:
         return
 
-    layer_key = "eagle_aux_hidden_state_layer_ids"
+    layer_key = {
+        "eagle3": "eagle_aux_hidden_state_layer_ids",
+        "dflash": "aux_hidden_state_layer_ids",
+    }[speculator_type]
     patched = 0
     for config_path in Path(save_path).rglob("config.json"):
         with open(config_path) as f:
@@ -921,7 +996,7 @@ def _update_draft_config_for_inference(
         )
 
     print(
-        f"[Kubeflow] Updated {patched} Eagle3 draft config.json file(s) "
+        f"[Kubeflow] Updated {patched} draft config.json file(s) "
         f"(target_hidden_size={target_hidden_size})",
         flush=True,
     )
@@ -1176,6 +1251,8 @@ def _speculator_train_only(
     resume_from_checkpoint: bool = False,
     from_pretrained: str | None = None,
     target_layer_ids: list[int] | None = None,
+    speculator_type: str = "eagle3",
+    **architecture_kwargs,
 ) -> None:
     """Training function injected into pods via inspect.getsource().
 
@@ -1187,8 +1264,17 @@ def _speculator_train_only(
 
     if "_set_phase" in globals():
         _set_phase("initializing", 0)  # noqa: F821
+    from pathlib import Path
+
+    from hs_connectors.transfer import FileTransfer
     from speculators.models.eagle3.data import shift_batch
-    from speculators.train.data import ArrowDataset, create_collate_fn
+    from speculators.train.data import ArrowDataset, CollateFn
+    from speculators.train.distributed import (
+        get_rank,
+        get_world_size,
+        is_distributed as speculators_is_distributed,
+        maybe_setup_distributed,
+    )
     from speculators.train.distributed_batch_sampler import (
         MultipackDistributedBatchSamplerV2,
     )
@@ -1207,14 +1293,15 @@ def _speculator_train_only(
             "Re-run data extraction (DATA_ONLY mode) before training."
         )
 
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    is_distributed = int(os.environ.get("WORLD_SIZE", 1)) > 1
-    if is_distributed:
-        torch.cuda.set_device(local_rank)
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl")
+    # Populates speculators' own distributed-topology state (local_rank, rank,
+    # is_distributed) from the launcher's env vars; Trainer reads this state
+    # internally rather than accepting it as constructor arguments.
+    maybe_setup_distributed()
+    rank = get_rank()
+    is_distributed = speculators_is_distributed()
 
-    model, verifier_config = _setup_eagle3_model(
+    model, verifier_config = _setup_speculator_model(
+        speculator_type=speculator_type,
         verifier_model=verifier_model,
         data_path=data_path,
         draft_vocab_size=draft_vocab_size,
@@ -1226,22 +1313,25 @@ def _speculator_train_only(
         target_layer_ids=target_layer_ids,
         is_distributed=is_distributed,
         rank=rank,
+        **architecture_kwargs,
     )
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
-    collate_fn = create_collate_fn(
+    collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
         num_target_layers=len(target_layer_ids),
         dtype=hs_dtype,
     )
 
+    hs_transfer = FileTransfer(Path(hidden_states_path))
     train_dataset = ArrowDataset(
         max_len=max_len,
         datapath=data_path,
-        hidden_states_path=hidden_states_path,
-        split_ratio=0.9,
+        transfer=hs_transfer,
+        train_ratio=0.9,
+        split="train",
         on_missing="skip",
         transform=AddUniformNoise(),
         hidden_states_dtype=hs_dtype,
@@ -1249,14 +1339,14 @@ def _speculator_train_only(
     val_dataset = ArrowDataset(
         max_len=max_len,
         datapath=data_path,
-        hidden_states_path=hidden_states_path,
-        split_ratio=-0.1,
+        transfer=hs_transfer,
+        train_ratio=0.9,
+        split="val",
         on_missing="skip",
         hidden_states_dtype=hs_dtype,
     )
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    rank = int(os.environ.get("RANK", 0))
+    world_size = get_world_size()
 
     train_batch_sampler = MultipackDistributedBatchSamplerV2(
         batch_max_length=max_len,
@@ -1286,8 +1376,6 @@ def _speculator_train_only(
         num_epochs=epochs,
         save_path=save_path,
         resume_from_checkpoint=resume_from_checkpoint,
-        is_distributed=is_distributed,
-        local_rank=local_rank,
         train_call_kwargs={"shift_fn": shift_batch},
         val_call_kwargs={"shift_fn": shift_batch},
         scheduler_type=scheduler_type,
@@ -1301,8 +1389,6 @@ def _speculator_train_only(
     )
 
     if resume_from_checkpoint and rank == 0:
-        from pathlib import Path
-
         interrupted_path = Path(save_path) / "interrupted"
         if interrupted_path.exists():
             import shutil
@@ -1326,6 +1412,7 @@ def _speculator_train_only(
         save_path=save_path,
         target_hidden_size=verifier_config.hidden_size,
         rank=rank,
+        speculator_type=speculator_type,
     )
 
     if "_set_phase" in globals():
@@ -1360,6 +1447,8 @@ def _speculator_online(
     target_layer_ids: list[int] | None = None,
     vllm_endpoint: str = "http://localhost:8234/v1",
     vllm_readiness_timeout_minutes: int = 60,
+    speculator_type: str = "eagle3",
+    **architecture_kwargs,
 ) -> None:
     """Online training function injected into pods via inspect.getsource().
 
@@ -1379,18 +1468,27 @@ def _speculator_online(
     health = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0] + "/health"
     _wait_for_vllm(health, timeout_minutes=vllm_readiness_timeout_minutes)
 
-    rank = int(os.environ.get("RANK", 0))
+    from speculators.train.distributed import (
+        get_rank,
+        get_world_size,
+        is_distributed as speculators_is_distributed,
+        maybe_setup_distributed,
+    )
+    import torch
+
+    # Populates speculators' own distributed-topology state (local_rank, rank,
+    # is_distributed) from the launcher's env vars; Trainer reads this state
+    # internally rather than accepting it as constructor arguments.
+    maybe_setup_distributed()
+    rank = get_rank()
+    is_distributed = speculators_is_distributed()
 
     if regenerate_responses:
         if rank == 0:
             dataset_name = _regenerate_responses(
                 dataset_name, output_dir, vllm_endpoint, max_samples
             )
-        if int(os.environ.get("WORLD_SIZE", 1)) > 1:
-            import torch
-
-            if not torch.distributed.is_initialized():
-                torch.distributed.init_process_group(backend="nccl")
+        if is_distributed:
             torch.distributed.barrier()
         if rank != 0:
             regen_output = os.path.join(output_dir, "regenerated_responses.jsonl")
@@ -1407,19 +1505,13 @@ def _speculator_online(
         _set_phase("setting_up_model", 12)  # noqa: F821
 
     from speculators.models.eagle3.data import shift_batch
-    from speculators.train.data import ArrowDataset, create_collate_fn
+    from speculators.train.data import ArrowDataset, CollateFn
     from speculators.train.trainer import Trainer, TrainerConfig
-    import torch
     from torch.utils.data import DataLoader
     from torch.utils.data.distributed import DistributedSampler
 
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    is_distributed = int(os.environ.get("WORLD_SIZE", 1)) > 1
-    if is_distributed:
-        torch.cuda.set_device(local_rank)
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl")
-    model, verifier_config = _setup_eagle3_model(
+    model, verifier_config = _setup_speculator_model(
+        speculator_type=speculator_type,
         verifier_model=verifier_model,
         data_path=data_dir,
         draft_vocab_size=draft_vocab_size,
@@ -1431,11 +1523,12 @@ def _speculator_online(
         target_layer_ids=target_layer_ids,
         is_distributed=is_distributed,
         rank=rank,
+        **architecture_kwargs,
     )
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
-    collate_fn = create_collate_fn(
+    collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
         num_target_layers=len(target_layer_ids),
@@ -1447,7 +1540,8 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        split_ratio=0.9,
+        train_ratio=0.9,
+        split="train",
         hidden_states_dtype=hs_dtype,
     )
     val_dataset = ArrowDataset(
@@ -1455,12 +1549,12 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        split_ratio=-0.1,
+        train_ratio=0.9,
+        split="val",
         hidden_states_dtype=hs_dtype,
     )
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    rank = int(os.environ.get("RANK", 0))
+    world_size = get_world_size()
 
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
     val_sampler = DistributedSampler(
@@ -1490,8 +1584,6 @@ def _speculator_online(
         num_epochs=epochs,
         save_path=output_dir,
         resume_from_checkpoint=resume_from_checkpoint,
-        is_distributed=is_distributed,
-        local_rank=local_rank,
         train_call_kwargs={"shift_fn": shift_batch},
         val_call_kwargs={"shift_fn": shift_batch},
         scheduler_type=scheduler_type,
@@ -1530,6 +1622,7 @@ def _speculator_online(
         save_path=output_dir,
         target_hidden_size=verifier_config.hidden_size,
         rank=rank,
+        speculator_type=speculator_type,
     )
 
     if "_set_phase" in globals():
@@ -1651,7 +1744,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         script += "\n\n"
 
     if needs_model_helper:
-        script += textwrap.dedent(inspect.getsource(_setup_eagle3_model))
+        script += textwrap.dedent(inspect.getsource(_setup_speculator_model))
         script += "\n\n"
         script += textwrap.dedent(inspect.getsource(_update_draft_config_for_inference))
         script += "\n\n"
@@ -1762,6 +1855,8 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    resume_from_checkpoint={cfg.resume_from_checkpoint!r},\n"
         f"    from_pretrained={cfg.from_pretrained!r},\n"
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
+        f"    speculator_type={trainer.speculator_type.value!r},\n"
+        f"    **{cfg._kwargs!r},\n"
         f")\n"
     )
 
@@ -1794,6 +1889,8 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
         f"    vllm_endpoint={VLLM_SIDECAR_ENDPOINT!r},\n"
         f"    vllm_readiness_timeout_minutes={trainer.vllm_readiness_timeout_minutes!r},\n"
+        f"    speculator_type={trainer.speculator_type.value!r},\n"
+        f"    **{cfg._kwargs!r},\n"
         f")\n"
     )
 
@@ -1928,12 +2025,11 @@ def apply_speculator_sidecar_overrides(
     ]
 
     if cfg.vllm_speculative_config is not None:
+        aux_layer_key = _AUX_LAYER_CONFIG_KEY[trainer.speculator_type]
         speculative_config: dict[str, Any] = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
-            "draft_model_config": {
-                "hf_config": {"eagle_aux_hidden_state_layer_ids": list(cfg.target_layer_ids or [])}
-            },
+            "draft_model_config": {"hf_config": {aux_layer_key: list(cfg.target_layer_ids or [])}},
         }
         vllm_overrides = cfg.vllm_speculative_config.to_dict()
         vllm_overrides.pop("num_speculative_tokens", None)
