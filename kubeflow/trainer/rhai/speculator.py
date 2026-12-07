@@ -808,6 +808,7 @@ def _preprocess_dataset(
     data_dir: str,
     total_seq_len: int,
     max_samples: int | None = None,
+    render_endpoint: str | None = None,
 ) -> int:
     """Preprocess dataset and save to disk. Shared helper injected via inspect.getsource().
 
@@ -836,6 +837,11 @@ def _preprocess_dataset(
     }
     if max_samples is not None:
         preprocess_kwargs["max_samples"] = max_samples
+    if render_endpoint is not None:
+        # Base vLLM server URL (no "/v1"), used by newer speculators releases to
+        # render natural-language conversations into speculator training rows
+        # via the server's /v1/chat/completions/render endpoint.
+        preprocess_kwargs["render_endpoint"] = render_endpoint
     dataset, processor = load_and_preprocess_dataset(**preprocess_kwargs)
     dataset.save_to_disk(data_dir)
     print(
@@ -1131,7 +1137,11 @@ def _speculator_data_only(
     if not endpoint.endswith("/v1"):
         endpoint += "/v1"
     print(f"[Kubeflow] Using vLLM endpoint: {endpoint}", flush=True)
-    health = endpoint.rsplit("/v1", 1)[0] + "/health"
+    # Base server URL (no "/v1"), shared by the health check and the dataset
+    # preprocessing render endpoint below -- works the same whether this is the
+    # managed sidecar or a self-managed external vLLM server.
+    vllm_base = endpoint.rsplit("/v1", 1)[0]
+    health = vllm_base + "/health"
     _wait_for_vllm(health, timeout_minutes=vllm_readiness_timeout_minutes)
 
     if regenerate_responses:
@@ -1154,7 +1164,7 @@ def _speculator_data_only(
         _set_phase("preprocessing", 10)  # noqa: F821
 
     num_samples = _preprocess_dataset(
-        verifier_model, dataset_name, save_path, total_seq_len, max_samples
+        verifier_model, dataset_name, save_path, total_seq_len, max_samples, vllm_base
     )
 
     if "_start_data_progress_server" in globals():
@@ -1465,7 +1475,11 @@ def _speculator_online(
     if "_set_phase" in globals():
         _set_phase("waiting_for_vllm", 3)  # noqa: F821
 
-    health = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0] + "/health"
+    # Base server URL (no "/v1"), shared by the health check and the dataset
+    # preprocessing render endpoint below -- works the same whether this is the
+    # managed sidecar or a self-managed external vLLM server.
+    vllm_base = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0]
+    health = vllm_base + "/health"
     _wait_for_vllm(health, timeout_minutes=vllm_readiness_timeout_minutes)
 
     from speculators.train.distributed import (
@@ -1499,7 +1513,9 @@ def _speculator_online(
         _set_phase("preprocessing", 8)  # noqa: F821
 
     data_dir = os.path.join(output_dir, "data")
-    _preprocess_dataset(verifier_model, dataset_name, data_dir, total_seq_len, max_samples)
+    _preprocess_dataset(
+        verifier_model, dataset_name, data_dir, total_seq_len, max_samples, vllm_base
+    )
 
     if "_set_phase" in globals():
         _set_phase("setting_up_model", 12)  # noqa: F821

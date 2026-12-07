@@ -2848,3 +2848,75 @@ def test_data_only_with_vllm_endpoint_script_has_hidden_states_path():
     assert "hidden_states_path='/mnt/kubeflow-checkpoints/output/hidden_states'" in script
 
     print("test execution complete")
+
+
+def test_data_only_script_wires_render_endpoint_for_sidecar():
+    """Test DATA_ONLY script passes the sidecar's base URL as render_endpoint."""
+    print("Executing test: DATA_ONLY script wires render_endpoint for sidecar")
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.DATA_ONLY,
+        vllm_resources={"nvidia.com/gpu": 1},
+        training_resources={"nvidia.com/gpu": 1},
+        dataset_name="ultrachat",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "render_endpoint" in script
+    assert "vllm_base = endpoint.rsplit" in script
+    assert "max_samples, vllm_base" in script
+
+    print("test execution complete")
+
+
+def test_data_only_with_vllm_endpoint_script_wires_render_endpoint():
+    """Test DATA_ONLY with an external vllm_endpoint still wires render_endpoint."""
+    print("Executing test: DATA_ONLY vllm_endpoint script wires render_endpoint")
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="pvc://shared/models/Qwen3-8B",
+        mode=SpeculatorMode.DATA_ONLY,
+        dataset_name="ultrachat",
+        output_dir="pvc://shared/output",
+        vllm_endpoint="http://vllm-svc:8000/v1",
+        hidden_states_path="pvc://shared/output/hidden_states",
+        config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 35]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "render_endpoint" in script
+    assert "vllm_base = endpoint.rsplit" in script
+    assert "max_samples, vllm_base" in script
+
+    print("test execution complete")
+
+
+def test_online_script_wires_render_endpoint():
+    """Test ONLINE script passes the sidecar's base URL as render_endpoint."""
+    print("Executing test: ONLINE script wires render_endpoint")
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.ONLINE,
+        dataset_name="ultrachat",
+        output_dir="pvc://test-pvc/output",
+        training_resources={"nvidia.com/gpu": 2},
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "render_endpoint" in script
+    assert "vllm_base = vllm_endpoint.rstrip" in script
+    assert "max_samples, vllm_base" in script
+
+    print("test execution complete")
