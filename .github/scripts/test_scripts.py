@@ -409,7 +409,9 @@ dev = [
         assert exit_code == 0
         assert '"httpx==0.28.1"' in updated
         assert '"pydantic==2.12.5"' in updated
-        assert '"kubeflow-trainer-api==2.1.0"' in updated
+        # kubeflow-trainer-api is unpinned: its range must be kept
+        assert '"kubeflow-trainer-api>=2.0.0"' in updated
+        assert "kubeflow-trainer-api==" not in updated
         assert '"kubeflow-katib-api==0.19.0"' in updated
         assert "Pinned" in stdout
 
@@ -433,6 +435,31 @@ dependencies = [
         assert '"requests>=2.25.0"' in updated
         assert "kubernetes==" not in updated
         assert "requests==" not in updated
+
+    def test_trainer_api_not_pinned(self):
+        """kubeflow-trainer-api keeps its range in the published wheel."""
+        pyproject = """\
+[project]
+name = "testpkg"
+dependencies = [
+  "kubeflow-trainer-api>=2.4.0,<2.5",
+]
+"""
+        lock = """\
+version = 1
+revision = 2
+requires-python = ">=3.10"
+
+[[package]]
+name = "kubeflow-trainer-api"
+version = "2.3.0"
+source = { git = "https://github.com/opendatahub-io/trainer.git" }
+"""
+        exit_code, updated, _, _ = self._run_pin(pyproject, lock)
+
+        assert exit_code == 0
+        assert '"kubeflow-trainer-api>=2.4.0,<2.5"' in updated
+        assert "kubeflow-trainer-api==" not in updated
 
     def test_optional_dependencies_pinned(self):
         """Optional dependencies get == pinned."""
