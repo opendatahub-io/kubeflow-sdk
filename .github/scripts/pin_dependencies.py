@@ -42,6 +42,16 @@ def normalize_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+# Packages whose version ranges are kept in the published wheel instead of
+# being pinned to the lock resolution. The lock resolution is constrained by
+# the pipelines extra (kfp-kubernetes pins kubernetes<31 and requests==2.33),
+# and freezing those versions into the base dependencies forces downgrades on
+# consumers that do not install the pipelines extra, such as the universal
+# training images (RHAI-136145). Keeping the ranges matches upstream
+# kubeflow/sdk, where these dependencies are not pinned.
+UNPINNED_PACKAGES = {"kubernetes", "requests"}
+
+
 def parse_lock_versions(lock_path: Path) -> dict[str, str]:
     """Build a package-name-to-version map from uv.lock.
 
@@ -200,6 +210,11 @@ def pin_dependencies(pyproject_path: Path, lock_path: Path) -> list[str]:
             # Extract the bare name (without extras) for lookup.
             bare_name = re.sub(r"\[.*\]", "", raw_name)
             normalized = normalize_name(bare_name)
+
+            # Keep the range for packages that must not be pinned.
+            if normalized in UNPINNED_PACKAGES:
+                result_lines.append(line)
+                continue
 
             if normalized not in resolved:
                 errors.append(f"Package '{bare_name}' not found in {lock_path}")

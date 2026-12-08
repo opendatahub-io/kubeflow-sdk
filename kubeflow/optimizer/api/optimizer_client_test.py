@@ -26,7 +26,7 @@ from kubeflow.optimizer.types.optimization_types import (
     OptimizationJob,
 )
 from kubeflow.optimizer.types.search_types import Search
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.types.types import (
     CustomTrainer,
     TrainJobTemplate,

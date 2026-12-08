@@ -20,7 +20,6 @@ from pyspark.sql import SparkSession
 import pytest
 
 from kubeflow.spark.backends.base import RuntimeBackend
-from kubeflow.spark.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.spark.types.types import (
     Driver,
     Executor,
@@ -31,6 +30,7 @@ from kubeflow.spark.types.types import (
     SparkJob,
     SparkJobStatus,
 )
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 
 
 class ConcreteBackend(RuntimeBackend):

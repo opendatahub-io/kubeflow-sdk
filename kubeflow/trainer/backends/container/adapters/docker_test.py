@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 
 
 def _make_mock_docker_module() -> Mock:

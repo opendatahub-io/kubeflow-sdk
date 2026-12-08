@@ -16,11 +16,11 @@
 
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.rhai.instrumentation.traininghub_callbacks import (
     build_training_hub_callback_injection_code,
     validate_callbacks,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 
 try:
     from training_hub import TrainingHubCallback, TrainingHubContext

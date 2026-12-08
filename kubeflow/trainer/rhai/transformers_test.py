@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.constants import constants
 from kubeflow.trainer.rhai.transformers import (
     PeriodicCheckpointConfig,
@@ -27,7 +28,6 @@ from kubeflow.trainer.rhai.transformers import (
     get_jit_checkpoint_injection_code,
     get_transformers_instrumentation_wrapper,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 
 
 def test_transformers_trainer_initialization():
