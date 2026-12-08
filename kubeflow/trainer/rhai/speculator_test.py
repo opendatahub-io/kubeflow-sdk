@@ -1707,7 +1707,6 @@ def test_apply_speculator_sidecar_overrides():
         output_dir="pvc://shared/speculator/run1",
         vllm_resources={"nvidia.com/gpu": 1},
         vllm_gpu_memory_utilization=0.85,
-        total_seq_len=4096,
         config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 35]),
     )
 
@@ -1733,7 +1732,6 @@ def test_apply_speculator_sidecar_overrides():
     )
     assert env_dict["SPECULATOR_GPU_MEM_UTIL"] == "0.85"
     assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "1"
-    assert env_dict["SPECULATOR_MAX_MODEL_LEN"] == "4096"
     assert env_dict["SPECULATOR_TARGET_LAYER_IDS"] == "2,18,33,35"
     assert "command" not in sidecar
     assert "args" not in sidecar

@@ -240,8 +240,7 @@ class SpeculativeDecodingTrainer:
         epochs: Training epochs (default: 3).
         lr: Learning rate (default: 1e-4).
         total_seq_len: Maximum sequence length for dataset preprocessing,
-            vLLM context window, and training (default: 8192). The managed vLLM sidecar
-            receives this value as ``SPECULATOR_MAX_MODEL_LEN`` for its launch command.
+            vLLM context window, and training (default: 8192).
         draft_vocab_size: Vocabulary size for the draft model. When ``None`` (default),
             auto-computed as ``min(8192, verifier_vocab_size)``.
         training_resources: Resources for the training container. Maps to
@@ -1979,7 +1978,6 @@ def apply_speculator_sidecar_overrides(
             "value": str(trainer.vllm_gpu_memory_utilization),
         },
         {"name": "SPECULATOR_VLLM_GPU_COUNT", "value": str(vllm_gpu_count)},
-        {"name": "SPECULATOR_MAX_MODEL_LEN", "value": str(trainer.total_seq_len)},
         {"name": "SPECULATOR_TARGET_LAYER_IDS", "value": layer_ids_str},
     ]
 
