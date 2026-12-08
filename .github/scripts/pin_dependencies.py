@@ -43,13 +43,17 @@ def normalize_name(name: str) -> str:
 
 
 # Packages whose version ranges are kept in the published wheel instead of
-# being pinned to the lock resolution. The lock resolution is constrained by
-# the pipelines extra (kfp-kubernetes pins kubernetes<31 and requests==2.33),
-# and freezing those versions into the base dependencies forces downgrades on
-# consumers that do not install the pipelines extra, such as the universal
-# training images (RHAI-136145). Keeping the ranges matches upstream
-# kubeflow/sdk, where these dependencies are not pinned.
-UNPINNED_PACKAGES = {"kubernetes", "requests"}
+# being pinned to the lock resolution:
+# - kubernetes, requests: the lock resolution is constrained by the pipelines
+#   extra (kfp-kubernetes pins kubernetes<31 and requests==2.33), and freezing
+#   those versions into the base dependencies forces downgrades on consumers
+#   that do not install the pipelines extra, such as the universal training
+#   images (RHAI-136145). Keeping the ranges matches upstream kubeflow/sdk.
+# - kubeflow-trainer-api: the dev lock resolves it from the ODH Trainer git
+#   override, whose python_api version string lags the released PyPI version.
+#   Pinning that string into the wheel would publish a stale requirement that
+#   violates the pyproject range (e.g. ==2.3.0 against >=2.4.0,<2.5).
+UNPINNED_PACKAGES = {"kubernetes", "requests", "kubeflow-trainer-api"}
 
 
 def parse_lock_versions(lock_path: Path) -> dict[str, str]:
