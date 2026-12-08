@@ -699,7 +699,7 @@ def test_training_script_distributed_batch_sampler():
 
     assert "_speculator_train_only" in script
     assert "MultipackDistributedBatchSamplerV2" in script
-    assert "init_process_group" in script
+    assert "maybe_setup_distributed()" in script
 
     print("test execution complete")
 
@@ -2320,7 +2320,8 @@ def test_online_script_uses_on_missing_generate():
 
     assert 'on_missing="generate"' in val_dataset_block
     assert "DistributedSampler" in script
-    assert "split_ratio=-0.1" in val_dataset_block
+    assert "train_ratio=0.9" in val_dataset_block
+    assert 'split="val"' in val_dataset_block
     assert "val_sampler = DistributedSampler(" in val_sampler_block
     assert "shuffle=False" in val_sampler_block
     assert "val_loader = DataLoader(" in script
@@ -2815,3 +2816,89 @@ def test_data_only_with_vllm_endpoint_script_has_hidden_states_path():
     assert "hidden_states_path='/mnt/kubeflow-checkpoints/output/hidden_states'" in script
 
     print("test execution complete")
+
+
+def test_dflash_remains_unsupported():
+    """Keep this compatibility branch limited to Eagle3 support."""
+    with pytest.raises(NotImplementedError, match="Currently only 'eagle3' is supported"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            speculator_type=SpeculatorType.DFLASH,
+            training_resources={"nvidia.com/gpu": 1},
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/arrow_dataset",
+            output_dir="pvc://test-pvc/output",
+        )
+
+
+def test_train_only_script_uses_speculators_08_data_and_distributed_apis():
+    """TRAIN_ONLY renders the Speculators 0.8 data and distributed APIs."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "from hs_connectors import FileTransfer" in script
+    assert "from speculators.train.data import ArrowDataset, CollateFn" in script
+    assert "FileTransfer(Path(hidden_states_path))" in script
+    assert "train_ratio=0.9" in script
+    assert 'split="train"' in script
+    assert 'split="val"' in script
+    assert "num_target_layers=len(target_layer_ids) - 1" in script
+    assert "preprocess=shift_batch" in script
+    assert "maybe_setup_distributed()" in script
+    assert "create_collate_fn" not in script
+    assert "type(model).get_trainer_kwargs(" in script
+    assert 'loss_fn="kl_div"' in script
+    assert 'loss_implementation="fused"' in script
+    assert "train_call_kwargs=train_call_kwargs" in script
+    assert "val_call_kwargs=val_call_kwargs" in script
+    assert (
+        "correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size" in script
+    )
+
+    trainer_config_start = script.index("config = TrainerConfig(")
+    trainer_config_end = script.index("\n    )", trainer_config_start)
+    trainer_config_block = script[trainer_config_start:trainer_config_end]
+    assert "is_distributed=" not in trainer_config_block
+    assert "local_rank=" not in trainer_config_block
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [SpeculatorMode.DATA_ONLY, SpeculatorMode.ONLINE],
+    ids=lambda mode: mode.value,
+)
+def test_data_preprocessing_receives_vllm_render_endpoint(mode):
+    """DATA_ONLY and ONLINE pass the vLLM base URL to Speculators preprocessing."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=mode,
+        dataset_name="ultrachat",
+        output_dir="pvc://test-pvc/output",
+        training_resources={"nvidia.com/gpu": 2} if mode == SpeculatorMode.ONLINE else None,
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "render_endpoint: str | None = None" in script
+    assert 'preprocess_kwargs["render_endpoint"] = render_endpoint' in script
+    assert "render_endpoint=vllm_base" in script
+    if mode == SpeculatorMode.ONLINE:
+        assert "preprocess=shift_batch" in script
+        assert "type(model).get_trainer_kwargs(" in script
+    else:
+        assert "preprocess=shift_batch" not in script
+        assert "type(model).get_trainer_kwargs(" not in script

@@ -749,6 +749,7 @@ def _preprocess_dataset(
     data_dir: str,
     total_seq_len: int,
     max_samples: int | None = None,
+    render_endpoint: str | None = None,
 ) -> int:
     """Preprocess dataset and save to disk. Shared helper injected via inspect.getsource().
 
@@ -777,6 +778,8 @@ def _preprocess_dataset(
     }
     if max_samples is not None:
         preprocess_kwargs["max_samples"] = max_samples
+    if render_endpoint is not None:
+        preprocess_kwargs["render_endpoint"] = render_endpoint
     dataset, processor = load_and_preprocess_dataset(**preprocess_kwargs)
     dataset.save_to_disk(data_dir)
     print(
@@ -861,6 +864,17 @@ def _setup_eagle3_model(
     if target_layer_ids is not None:
         from_training_kwargs["target_layer_ids"] = target_layer_ids
     model = Eagle3DraftModel.from_training_args(verifier_config, **from_training_kwargs)
+
+    if target_layer_ids is not None:
+        # EAGLE3's FC layer is built for all four target layers, but the training
+        # dataset concatenates only the three input hidden-state layers.
+        correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size
+        if model.fc.in_features != correct_in_features:
+            model.fc = torch.nn.Linear(
+                correct_in_features,
+                verifier_config.hidden_size,
+                bias=False,
+            ).to(dtype=model.fc.weight.dtype)
 
     return model, verifier_config
 
@@ -1056,7 +1070,8 @@ def _speculator_data_only(
     if not endpoint.endswith("/v1"):
         endpoint += "/v1"
     print(f"[Kubeflow] Using vLLM endpoint: {endpoint}", flush=True)
-    health = endpoint.rsplit("/v1", 1)[0] + "/health"
+    vllm_base = endpoint.rsplit("/v1", 1)[0]
+    health = vllm_base + "/health"
     _wait_for_vllm(health, timeout_minutes=vllm_readiness_timeout_minutes)
 
     if regenerate_responses:
@@ -1079,7 +1094,12 @@ def _speculator_data_only(
         _set_phase("preprocessing", 10)  # noqa: F821
 
     num_samples = _preprocess_dataset(
-        verifier_model, dataset_name, save_path, total_seq_len, max_samples
+        verifier_model,
+        dataset_name,
+        save_path,
+        total_seq_len,
+        max_samples,
+        render_endpoint=vllm_base,
     )
 
     if "_start_data_progress_server" in globals():
@@ -1184,11 +1204,17 @@ def _speculator_train_only(
     """
     import contextlib
     import os
+    from pathlib import Path
 
-    if "_set_phase" in globals():
-        _set_phase("initializing", 0)  # noqa: F821
+    from hs_connectors import FileTransfer
     from speculators.models.eagle3.data import shift_batch
-    from speculators.train.data import ArrowDataset, create_collate_fn
+    from speculators.train.data import ArrowDataset, CollateFn
+    from speculators.train.distributed import (
+        get_rank,
+        get_world_size,
+        is_distributed as speculators_is_distributed,
+        maybe_setup_distributed,
+    )
     from speculators.train.distributed_batch_sampler import (
         MultipackDistributedBatchSamplerV2,
     )
@@ -1196,6 +1222,12 @@ def _speculator_train_only(
     from speculators.train.trainer import Trainer, TrainerConfig
     import torch
     from torch.utils.data import DataLoader
+
+    if target_layer_ids is None:
+        raise ValueError("target_layer_ids is required for Eagle3 training.")
+
+    if "_set_phase" in globals():
+        _set_phase("initializing", 0)  # noqa: F821
 
     rank = int(os.environ.get("RANK", "0"))
     marker_name = f"{EXTRACTION_INCOMPLETE_MARKER}.rank-{rank}"  # noqa: F821
@@ -1207,12 +1239,9 @@ def _speculator_train_only(
             "Re-run data extraction (DATA_ONLY mode) before training."
         )
 
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    is_distributed = int(os.environ.get("WORLD_SIZE", 1)) > 1
-    if is_distributed:
-        torch.cuda.set_device(local_rank)
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl")
+    maybe_setup_distributed()
+    rank = get_rank()
+    is_distributed = speculators_is_distributed()
 
     model, verifier_config = _setup_eagle3_model(
         verifier_model=verifier_model,
@@ -1230,18 +1259,21 @@ def _speculator_train_only(
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
-    collate_fn = create_collate_fn(
+    collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
-        num_target_layers=len(target_layer_ids),
+        num_target_layers=len(target_layer_ids) - 1,
         dtype=hs_dtype,
+        preprocess=shift_batch,
     )
 
+    hs_transfer = FileTransfer(Path(hidden_states_path))
     train_dataset = ArrowDataset(
         max_len=max_len,
         datapath=data_path,
-        hidden_states_path=hidden_states_path,
-        split_ratio=0.9,
+        transfer=hs_transfer,
+        train_ratio=0.9,
+        split="train",
         on_missing="skip",
         transform=AddUniformNoise(),
         hidden_states_dtype=hs_dtype,
@@ -1249,14 +1281,15 @@ def _speculator_train_only(
     val_dataset = ArrowDataset(
         max_len=max_len,
         datapath=data_path,
-        hidden_states_path=hidden_states_path,
-        split_ratio=-0.1,
+        transfer=hs_transfer,
+        train_ratio=0.9,
+        split="val",
         on_missing="skip",
         hidden_states_dtype=hs_dtype,
     )
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    rank = int(os.environ.get("RANK", 0))
+    world_size = get_world_size()
+    rank = get_rank()
 
     train_batch_sampler = MultipackDistributedBatchSamplerV2(
         batch_max_length=max_len,
@@ -1281,15 +1314,20 @@ def _speculator_train_only(
     with contextlib.suppress(NameError):
         _set_steps_per_epoch(len(train_loader))  # noqa: F821
 
+    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(
+        ttt_steps=ttt_steps,
+        ttt_step_loss_decay=1.0,
+        loss_fn="kl_div",
+        loss_implementation="fused",
+    )
+
     config = TrainerConfig(
         lr=lr,
         num_epochs=epochs,
         save_path=save_path,
         resume_from_checkpoint=resume_from_checkpoint,
-        is_distributed=is_distributed,
-        local_rank=local_rank,
-        train_call_kwargs={"shift_fn": shift_batch},
-        val_call_kwargs={"shift_fn": shift_batch},
+        train_call_kwargs=train_call_kwargs,
+        val_call_kwargs=val_call_kwargs,
         scheduler_type=scheduler_type,
         scheduler_warmup_steps=scheduler_warmup_steps,
         scheduler_total_steps=scheduler_total_steps,
@@ -1301,8 +1339,6 @@ def _speculator_train_only(
     )
 
     if resume_from_checkpoint and rank == 0:
-        from pathlib import Path
-
         interrupted_path = Path(save_path) / "interrupted"
         if interrupted_path.exists():
             import shutil
@@ -1373,24 +1409,34 @@ def _speculator_online(
     import contextlib
     import os
 
+    if target_layer_ids is None:
+        raise ValueError("target_layer_ids is required for Eagle3 training.")
+
     if "_set_phase" in globals():
         _set_phase("waiting_for_vllm", 3)  # noqa: F821
 
-    health = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0] + "/health"
+    vllm_base = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0]
+    health = vllm_base + "/health"
     _wait_for_vllm(health, timeout_minutes=vllm_readiness_timeout_minutes)
 
-    rank = int(os.environ.get("RANK", 0))
+    from speculators.train.distributed import (
+        get_rank,
+        get_world_size,
+        is_distributed as speculators_is_distributed,
+        maybe_setup_distributed,
+    )
+    import torch
+
+    maybe_setup_distributed()
+    rank = get_rank()
+    is_distributed = speculators_is_distributed()
 
     if regenerate_responses:
         if rank == 0:
             dataset_name = _regenerate_responses(
                 dataset_name, output_dir, vllm_endpoint, max_samples
             )
-        if int(os.environ.get("WORLD_SIZE", 1)) > 1:
-            import torch
-
-            if not torch.distributed.is_initialized():
-                torch.distributed.init_process_group(backend="nccl")
+        if is_distributed:
             torch.distributed.barrier()
         if rank != 0:
             regen_output = os.path.join(output_dir, "regenerated_responses.jsonl")
@@ -1401,24 +1447,24 @@ def _speculator_online(
         _set_phase("preprocessing", 8)  # noqa: F821
 
     data_dir = os.path.join(output_dir, "data")
-    _preprocess_dataset(verifier_model, dataset_name, data_dir, total_seq_len, max_samples)
+    _preprocess_dataset(
+        verifier_model,
+        dataset_name,
+        data_dir,
+        total_seq_len,
+        max_samples,
+        render_endpoint=vllm_base,
+    )
 
     if "_set_phase" in globals():
         _set_phase("setting_up_model", 12)  # noqa: F821
 
     from speculators.models.eagle3.data import shift_batch
-    from speculators.train.data import ArrowDataset, create_collate_fn
+    from speculators.train.data import ArrowDataset, CollateFn
     from speculators.train.trainer import Trainer, TrainerConfig
-    import torch
     from torch.utils.data import DataLoader
     from torch.utils.data.distributed import DistributedSampler
 
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    is_distributed = int(os.environ.get("WORLD_SIZE", 1)) > 1
-    if is_distributed:
-        torch.cuda.set_device(local_rank)
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl")
     model, verifier_config = _setup_eagle3_model(
         verifier_model=verifier_model,
         data_path=data_dir,
@@ -1435,11 +1481,12 @@ def _speculator_online(
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
-    collate_fn = create_collate_fn(
+    collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
-        num_target_layers=len(target_layer_ids),
+        num_target_layers=len(target_layer_ids) - 1,
         dtype=hs_dtype,
+        preprocess=shift_batch,
     )
 
     train_dataset = ArrowDataset(
@@ -1447,7 +1494,8 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        split_ratio=0.9,
+        train_ratio=0.9,
+        split="train",
         hidden_states_dtype=hs_dtype,
     )
     val_dataset = ArrowDataset(
@@ -1455,12 +1503,13 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        split_ratio=-0.1,
+        train_ratio=0.9,
+        split="val",
         hidden_states_dtype=hs_dtype,
     )
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    rank = int(os.environ.get("RANK", 0))
+    world_size = get_world_size()
+    rank = get_rank()
 
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
     val_sampler = DistributedSampler(
@@ -1485,15 +1534,20 @@ def _speculator_online(
     with contextlib.suppress(NameError):
         _set_steps_per_epoch(len(train_loader))  # noqa: F821
 
+    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(
+        ttt_steps=ttt_steps,
+        ttt_step_loss_decay=1.0,
+        loss_fn="kl_div",
+        loss_implementation="fused",
+    )
+
     config = TrainerConfig(
         lr=lr,
         num_epochs=epochs,
         save_path=output_dir,
         resume_from_checkpoint=resume_from_checkpoint,
-        is_distributed=is_distributed,
-        local_rank=local_rank,
-        train_call_kwargs={"shift_fn": shift_batch},
-        val_call_kwargs={"shift_fn": shift_batch},
+        train_call_kwargs=train_call_kwargs,
+        val_call_kwargs=val_call_kwargs,
         scheduler_type=scheduler_type,
         scheduler_warmup_steps=scheduler_warmup_steps,
         scheduler_total_steps=scheduler_total_steps,
