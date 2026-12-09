@@ -239,8 +239,8 @@ class SpeculativeDecodingTrainer:
             Useful for quick testing. When ``None`` (default), all samples are used.
         epochs: Training epochs (default: 3).
         lr: Learning rate (default: 1e-4).
-        total_seq_len: Maximum sequence length for dataset preprocessing,
-            vLLM context window, and training (default: 8192).
+        total_seq_len: Maximum sequence length for dataset preprocessing and training
+            (default: 8192).
         draft_vocab_size: Vocabulary size for the draft model. When ``None`` (default),
             auto-computed as ``min(8192, verifier_vocab_size)``.
         training_resources: Resources for the training container. Maps to
@@ -251,6 +251,8 @@ class SpeculativeDecodingTrainer:
             Example:
             ``{"nvidia.com/gpu": 1, "memory": "96Gi", "cpu": "4"}``.
         vllm_gpu_memory_utilization: Fraction of GPU memory for vLLM (default: 0.9).
+        vllm_max_model_len: Maximum context length for the managed vLLM sidecar. When
+            ``None`` (default), vLLM uses its default maximum model length.
         config: A ``SpeculatorConfig`` containing advanced speculator training and
             data-generation settings. To configure the managed vLLM sidecar, set its
             ``vllm_speculative_config`` field to a ``VLLMSpeculativeConfig`` instance;
@@ -289,6 +291,7 @@ class SpeculativeDecodingTrainer:
     draft_vocab_size: int | None = None
     vllm_resources: dict | None = None
     vllm_gpu_memory_utilization: float = 0.9
+    vllm_max_model_len: int | None = None
     config: SpeculatorConfig | None = None
     packages_to_install: list[str] | None = None
     pip_index_urls: list[str] = field(
@@ -547,6 +550,16 @@ class SpeculativeDecodingTrainer:
             raise ValueError(
                 "vllm_gpu_memory_utilization must be in range (0, 1.0], "
                 f"got {self.vllm_gpu_memory_utilization!r}."
+            )
+
+        if self.vllm_max_model_len is not None and (
+            isinstance(self.vllm_max_model_len, bool)
+            or not isinstance(self.vllm_max_model_len, int)
+            or self.vllm_max_model_len < 1
+        ):
+            raise ValueError(
+                "vllm_max_model_len must be a positive integer or None, "
+                f"got {self.vllm_max_model_len!r}."
             )
 
         if isinstance(self.vllm_readiness_timeout_minutes, bool) or not isinstance(
@@ -1980,6 +1993,14 @@ def apply_speculator_sidecar_overrides(
         {"name": "SPECULATOR_VLLM_GPU_COUNT", "value": str(vllm_gpu_count)},
         {"name": "SPECULATOR_TARGET_LAYER_IDS", "value": layer_ids_str},
     ]
+
+    if trainer.vllm_max_model_len is not None:
+        sidecar_env.append(
+            {
+                "name": "SPECULATOR_MAX_MODEL_LEN",
+                "value": str(trainer.vllm_max_model_len),
+            }
+        )
 
     if cfg.vllm_speculative_config is not None:
         speculative_config: dict[str, Any] = {

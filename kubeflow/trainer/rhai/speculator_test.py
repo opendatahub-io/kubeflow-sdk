@@ -122,6 +122,7 @@ def test_empty_vllm_config_sends_extraction_defaults():
     ]["template"]["spec"]
     env = {entry["name"]: entry["value"] for entry in pod_spec["initContainers"][0]["env"]}
 
+    assert "SPECULATOR_MAX_MODEL_LEN" not in env
     assert json.loads(env["SPECULATOR_VLLM_SPECULATIVE_CONFIG"]) == {
         "method": "extract_hidden_states",
         "num_speculative_tokens": 1,
@@ -154,6 +155,7 @@ def test_speculator_trainer_keeps_vllm_settings_at_root():
         mode=SpeculatorMode.DATA_ONLY,
         vllm_resources={"nvidia.com/gpu": 1, "memory": "96Gi"},
         vllm_gpu_memory_utilization=0.85,
+        vllm_max_model_len=12288,
         vllm_readiness_timeout_minutes=120,
         training_resources={"nvidia.com/gpu": 1},
         dataset_name="ultrachat",
@@ -163,6 +165,7 @@ def test_speculator_trainer_keeps_vllm_settings_at_root():
 
     assert trainer.vllm_resources == {"nvidia.com/gpu": 1, "memory": "96Gi"}
     assert trainer.vllm_gpu_memory_utilization == 0.85
+    assert trainer.vllm_max_model_len == 12288
     assert trainer.vllm_readiness_timeout_minutes == 120
 
     script = _render_speculator_training_script(trainer)
@@ -181,6 +184,21 @@ def test_trainer_rejects_invalid_vllm_gpu_memory_utilization(gpu_memory_utilizat
             data_path="pvc://test-pvc/data",
             output_dir="pvc://test-pvc/output",
             vllm_gpu_memory_utilization=gpu_memory_utilization,
+        )
+
+
+@pytest.mark.parametrize("max_model_len", [0, -1, 1.5, "12288", True])
+def test_trainer_rejects_invalid_vllm_max_model_len(max_model_len):
+    """Test root-level vLLM maximum model length validation."""
+    with pytest.raises(ValueError, match="vllm_max_model_len"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            training_resources={"nvidia.com/gpu": 1},
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/data",
+            output_dir="pvc://test-pvc/output",
+            vllm_max_model_len=max_model_len,
         )
 
 
@@ -223,6 +241,7 @@ def test_speculator_trainer_initialization():
     assert trainer.training_resources == {"nvidia.com/gpu": 1}
     assert trainer.vllm_resources is None
     assert trainer.vllm_gpu_memory_utilization == 0.9
+    assert trainer.vllm_max_model_len is None
     assert trainer.vllm_endpoint is None
     assert trainer.vllm_readiness_timeout_minutes == 60
     assert trainer.config.target_layer_ids == [2, 16, 29, 31]
@@ -1707,6 +1726,7 @@ def test_apply_speculator_sidecar_overrides():
         output_dir="pvc://shared/speculator/run1",
         vllm_resources={"nvidia.com/gpu": 1},
         vllm_gpu_memory_utilization=0.85,
+        vllm_max_model_len=12288,
         config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 35]),
     )
 
@@ -1732,6 +1752,7 @@ def test_apply_speculator_sidecar_overrides():
     )
     assert env_dict["SPECULATOR_GPU_MEM_UTIL"] == "0.85"
     assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "1"
+    assert env_dict["SPECULATOR_MAX_MODEL_LEN"] == "12288"
     assert env_dict["SPECULATOR_TARGET_LAYER_IDS"] == "2,18,33,35"
     assert "command" not in sidecar
     assert "args" not in sidecar
