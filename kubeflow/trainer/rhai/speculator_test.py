@@ -1444,7 +1444,8 @@ def test_data_only_script_embeds_datagen_script():
     b64_value = b64_line.split('"')[1]
     decoded = base64.b64decode(b64_value).decode("utf-8")
     assert "generate_hidden_states_async" in decoded
-    assert "def main():" in decoded
+    assert "hidden_states_path, _ = await generate_hidden_states_async(" in decoded
+    assert "def generate_offline_data(" in decoded
 
     print("test execution complete")
 
