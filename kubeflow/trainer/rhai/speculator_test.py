@@ -1449,6 +1449,8 @@ def test_data_only_script_embeds_datagen_script():
     assert "dataset_item = dataset[i]" in decoded
     assert "build_client_item(dataset_item)" in decoded
     assert "def generate_offline_data(" in decoded
+    assert 'if __name__ == "__main__":' in decoded
+    assert "typer.run(generate_offline_data)" in decoded
 
     print("test execution complete")
 

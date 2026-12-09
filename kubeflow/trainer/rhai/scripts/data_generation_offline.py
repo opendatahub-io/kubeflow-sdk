@@ -520,3 +520,7 @@ def generate_offline_data(
         sys.exit(1)
 
     logger.info("Data generation complete!")
+
+
+if __name__ == "__main__":
+    typer.run(generate_offline_data)
