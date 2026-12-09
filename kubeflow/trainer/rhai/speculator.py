@@ -70,6 +70,15 @@ class SpeculatorType(Enum):
 
 
 _SUPPORTED_DTYPES = {"bfloat16", "float16", "float32"}
+_REGEN_SUPPORTED_DATASETS = (
+    "sharegpt",
+    "ultrachat",
+    "gsm8k",
+    "magpie",
+    "nemotron",
+    "open-perfectblend",
+    "hermes-fc",
+)
 
 
 @dataclass(init=False)
@@ -231,14 +240,13 @@ class SpeculativeDecodingTrainer:
             (required for TRAIN_ONLY).
         data_path: PVC URI (``pvc://<name>/<path>``) to preprocessed Arrow dataset
             (required for TRAIN_ONLY).
-        dataset_name: Source dataset for DATA_ONLY, OFFLINE, or ONLINE mode. If
-            ``regenerate_responses=True``, provide one built-in name:
-            ``"magpie"``, ``"ultrachat"``, or ``"gsm8k"``. If regeneration is disabled,
-            provide a PVC URI to a ``.json``/``.jsonl`` file in Speculators' supported
-            conversation or pre-tokenized format (for example,
-            ``"pvc://shared/data/custom.jsonl"``); bare built-in names are not accepted
-            by Speculators 0.9.0 preprocessing. Hugging Face IDs and direct filesystem
-            paths are not accepted by this SDK field.
+        dataset_name: Source dataset for DATA_ONLY, OFFLINE, or ONLINE mode. With
+            ``regenerate_responses=True``, provide one built-in preset: ``"sharegpt"``,
+            ``"ultrachat"``, ``"gsm8k"``, ``"magpie"``, ``"nemotron"``,
+            ``"open-perfectblend"``, or ``"hermes-fc"``. With regeneration disabled,
+            provide a PVC JSON/JSONL URI in Speculators' supported conversation or
+            pre-tokenized format (for example, ``"pvc://shared/data/custom.jsonl"``).
+            Hugging Face IDs and direct filesystem paths are not accepted by this SDK field.
         max_samples: Maximum number of dataset samples to use for data generation.
             Useful for quick testing. When ``None`` (default), all samples are used.
         epochs: Training epochs (default: 3).
@@ -267,12 +275,12 @@ class SpeculativeDecodingTrainer:
         output_dir: Directory for saving outputs. Supports PVC URIs
             (pvc://<name>/<path>). The SDK auto-mounts the volume and resolves the path.
         regenerate_responses: When True, regenerate assistant responses with the verifier
-            through vLLM before preprocessing. In this mode, ``dataset_name`` must be one
-            of the built-in presets (``"magpie"``, ``"ultrachat"``, or ``"gsm8k"``); PVC
-            dataset files cannot be used. The generated ``regenerated_responses.jsonl`` is
-            saved under ``output_dir`` and then preprocessed. When False (default), use a
-            supported PVC JSON/JSONL ``dataset_name`` instead. Only supported in DATA_ONLY,
-            OFFLINE, and ONLINE modes.
+            through vLLM before preprocessing. ``dataset_name`` must be one of these
+            built-in presets: ``sharegpt``, ``ultrachat``, ``gsm8k``, ``magpie``,
+            ``nemotron``, ``open-perfectblend``, or ``hermes-fc``. The generated
+            ``regenerated_responses.jsonl`` is saved under ``output_dir`` and then
+            preprocessed. When False (default), provide an existing supported PVC
+            JSON/JSONL dataset. Only supported in DATA_ONLY, OFFLINE, and ONLINE modes.
         vllm_endpoint: URL of self-managed vLLM endpoint for hidden state extraction.
             Required for OFFLINE mode. Optional for DATA_ONLY mode (skips sidecar).
             Example: ``"http://vllm-verifier-svc:8000/v1"``.
@@ -385,18 +393,17 @@ class SpeculativeDecodingTrainer:
         ):
             raise ValueError(
                 f"dataset_name is required for {self.mode.name} mode. "
-                "Provide a built-in name ('magpie', 'ultrachat', 'gsm8k') or "
+                f"Provide a built-in name from {_REGEN_SUPPORTED_DATASETS} or "
                 "a PVC URI to a .json/.jsonl file (e.g. 'pvc://shared/data/custom.jsonl')."
             )
 
-        _builtin_datasets = ("magpie", "ultrachat", "gsm8k")
         if (
             self.dataset_name
             and not self.dataset_name.startswith(PVC_URI_SCHEME)
-            and self.dataset_name not in _builtin_datasets
+            and self.dataset_name not in _REGEN_SUPPORTED_DATASETS
         ):
             raise ValueError(
-                f"dataset_name must be a built-in name {_builtin_datasets} or a PVC URI "
+                f"dataset_name must be a built-in name {_REGEN_SUPPORTED_DATASETS} or a PVC URI "
                 f"to a .json/.jsonl file (e.g. 'pvc://shared/data/custom.jsonl'), "
                 f"got {self.dataset_name!r}."
             )
@@ -408,6 +415,18 @@ class SpeculativeDecodingTrainer:
             raise ValueError(
                 f"dataset_name PVC URI must point to a .json or .jsonl file, "
                 f"got {self.dataset_name!r}."
+            )
+
+        if (
+            self.mode in (SpeculatorMode.DATA_ONLY, SpeculatorMode.OFFLINE, SpeculatorMode.ONLINE)
+            and self.dataset_name in _REGEN_SUPPORTED_DATASETS
+            and not self.regenerate_responses
+        ):
+            raise ValueError(
+                f"Built-in dataset_name '{self.dataset_name}' requires "
+                "regenerate_responses=True. With regeneration disabled, provide a "
+                f"PVC JSON/JSONL URI in a supported format instead. Supported built-ins: "
+                f"{', '.join(_REGEN_SUPPORTED_DATASETS)}."
             )
 
         if (
@@ -483,16 +502,10 @@ class SpeculativeDecodingTrainer:
                 "regenerate_responses is only supported in DATA_ONLY, OFFLINE, and ONLINE modes."
             )
 
-        _regen_supported_datasets = ("magpie", "ultrachat", "gsm8k")
-        if self.regenerate_responses and self.dataset_name not in _regen_supported_datasets:
+        if self.regenerate_responses and self.dataset_name not in _REGEN_SUPPORTED_DATASETS:
             raise ValueError(
-                f"regenerate_responses requires dataset_name to be one of "
-                f"{_regen_supported_datasets}, got {self.dataset_name!r}. "
-                f"These are the only supported datasets for response regeneration: "
-                f"magpie (Magpie-Align/Magpie-Llama-3.1-Pro-300K-Filtered), "
-                f"ultrachat (HuggingFaceH4/ultrachat_200k), "
-                f"gsm8k (openai/gsm8k). "
-                f"PVC paths and other dataset names are not supported."
+                f"regenerate_responses requires dataset_name to be a built-in preset "
+                f"from {_REGEN_SUPPORTED_DATASETS}, got {self.dataset_name!r}."
             )
 
         if not isinstance(self.epochs, int) or self.epochs < 1:
@@ -994,22 +1007,21 @@ def _regenerate_responses(
         _set_phase("regenerating_responses", 5)  # noqa: F821
 
     print(f"[Kubeflow] Regenerating responses via vLLM endpoint '{vllm_endpoint}'", flush=True)
+    print(
+        "[Kubeflow] Built-in response-regeneration datasets: "
+        "sharegpt, ultrachat, gsm8k, magpie, nemotron, open-perfectblend, hermes-fc",
+        flush=True,
+    )
 
     os.makedirs(save_path, exist_ok=True)
     regen_output = str(Path(save_path) / "regenerated_responses.jsonl")
     chat_endpoint = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0] + "/v1/chat/completions"
 
-    regen_script_path = "/tmp/response_regeneration.py"
-    if not os.path.exists(regen_script_path):
-        import base64
-
-        regen_content = base64.b64decode(_REGEN_SCRIPT_B64).decode("utf-8")  # noqa: F821
-        with open(regen_script_path, "w") as f:
-            f.write(regen_content)
-
     regen_cmd = [
         sys.executable,
-        regen_script_path,
+        "-m",
+        "speculators",
+        "regenerate-responses",
         "--endpoint",
         chat_endpoint,
         "--dataset",
@@ -1022,7 +1034,9 @@ def _regenerate_responses(
     print(f"[Kubeflow] Regenerating responses using dataset '{dataset_name}'", flush=True)
     regen_result = subprocess.run(regen_cmd, capture_output=False)
     if regen_result.returncode != 0:
-        raise RuntimeError(f"response_regeneration.py exited with code {regen_result.returncode}")
+        raise RuntimeError(
+            f"Speculators regenerate-responses exited with code {regen_result.returncode}"
+        )
     print(f"[Kubeflow] Responses saved to {regen_output}", flush=True)
     return regen_output
 
@@ -1052,7 +1066,7 @@ def _speculator_data_only(
     import subprocess
     import sys
 
-    hidden_states_dir = os.path.join(save_path, "hidden_states")
+    hidden_states_dir = hidden_states_path or os.path.join(save_path, "hidden_states")
     os.makedirs(save_path, exist_ok=True)
     os.makedirs(hidden_states_dir, exist_ok=True)
 
@@ -1134,18 +1148,12 @@ def _speculator_data_only(
         flush=True,
     )
 
-    script_path = "/tmp/data_generation_offline.py"
-    if not os.path.exists(script_path):
-        import base64
-
-        script_content = base64.b64decode(_DATAGEN_SCRIPT_B64).decode("utf-8")  # noqa: F821
-        with open(script_path, "w") as f:
-            f.write(script_content)
-
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     datagen_cmd = [
         sys.executable,
-        script_path,
+        "-m",
+        "speculators",
+        "generate-offline-data",
         "--preprocessed-data",
         save_path,
         "--endpoint",
@@ -1161,8 +1169,6 @@ def _speculator_data_only(
     ]
     if not hidden_states_path:
         datagen_cmd.extend(["--model", verifier_model])
-    if hidden_states_path:
-        datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])
     if max_samples is not None:
         datagen_cmd.extend(["--max-samples", str(max_samples)])
     print(
@@ -1171,7 +1177,9 @@ def _speculator_data_only(
     )
     result = subprocess.run(datagen_cmd, capture_output=False)
     if result.returncode != 0:
-        raise RuntimeError(f"data_generation_offline.py exited with code {result.returncode}")
+        raise RuntimeError(
+            f"Speculators generate-offline-data exited with code {result.returncode}"
+        )
 
     if os.path.exists(incomplete_marker):
         try:
@@ -1734,23 +1742,10 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
     needs_regen = needs_data or needs_online
 
     if needs_regen:
-        import base64
-        from pathlib import Path
-
-        regen_script_path = Path(__file__).parent / "scripts" / "response_regeneration.py"
-        regen_b64 = base64.b64encode(regen_script_path.read_bytes()).decode("ascii")
-        script += f'_REGEN_SCRIPT_B64 = "{regen_b64}"\n\n'
         script += textwrap.dedent(inspect.getsource(_regenerate_responses))
         script += "\n\n"
 
     if needs_data:
-        import base64
-        from pathlib import Path
-
-        datagen_script_path = Path(__file__).parent / "scripts" / "data_generation_offline.py"
-        datagen_b64 = base64.b64encode(datagen_script_path.read_bytes()).decode("ascii")
-
-        script += f'_DATAGEN_SCRIPT_B64 = "{datagen_b64}"\n\n'
         script += textwrap.dedent(inspect.getsource(_speculator_data_only))
 
     if needs_train:
@@ -1790,11 +1785,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
 
     offline_hs_path = resolved_hidden_states if _uses_external_vllm else None
 
-    offline_train_hs_path = (
-        f"{resolved_output_dir}/hidden_states"
-        if trainer.mode == SpeculatorMode.OFFLINE
-        else resolved_hidden_states
-    )
+    offline_train_hs_path = resolved_hidden_states
 
     data_call = (
         f"_speculator_data_only(\n"

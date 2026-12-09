@@ -24,7 +24,8 @@ from kubeflow.trainer.rhai.instrumentation.speculator_progression import (
     _create_speculator_progression_instrumentation,
 )
 from kubeflow.trainer.rhai.speculator import (
-    SpeculativeDecodingTrainer,
+    _REGEN_SUPPORTED_DATASETS,
+    SpeculativeDecodingTrainer as _SpeculativeDecodingTrainer,
     SpeculatorConfig,
     SpeculatorMode,
     SpeculatorType,
@@ -36,6 +37,15 @@ from kubeflow.trainer.rhai.speculator import (
 )
 from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.types import types
+
+
+class SpeculativeDecodingTrainer(_SpeculativeDecodingTrainer):
+    """Default preset-based fixtures to the supported regeneration flow."""
+
+    def __init__(self, *args, **kwargs):
+        if kwargs.get("dataset_name") in _REGEN_SUPPORTED_DATASETS:
+            kwargs.setdefault("regenerate_responses", True)
+        super().__init__(*args, **kwargs)
 
 
 def test_vllm_config_defaults():
@@ -271,7 +281,7 @@ def test_speculator_trainer_with_custom_config():
         epochs=5,
         lr=5e-5,
         total_seq_len=4096,
-        packages_to_install=["speculators"],
+        packages_to_install=["speculators==0.9.0"],
         pip_index_urls=["https://custom.pypi.org/simple"],
         env={"WANDB_DISABLED": "true"},
         enable_progression_tracking=True,
@@ -293,7 +303,7 @@ def test_speculator_trainer_with_custom_config():
     assert trainer.lr == 5e-5
     assert trainer.total_seq_len == 4096
     assert trainer.training_resources == {"nvidia.com/gpu": 2}
-    assert trainer.packages_to_install == ["speculators"]
+    assert trainer.packages_to_install == ["speculators==0.9.0"]
     assert trainer.pip_index_urls == ["https://custom.pypi.org/simple"]
     assert trainer.env == {"WANDB_DISABLED": "true"}
     assert trainer.metrics_port == 28090
@@ -1329,6 +1339,77 @@ def test_data_only_requires_dataset_name():
     print("test execution complete")
 
 
+def test_regeneration_supported_builtin_dataset_list():
+    """Track the upstream response-regeneration presets supported by the SDK."""
+    assert _REGEN_SUPPORTED_DATASETS == (
+        "sharegpt",
+        "ultrachat",
+        "gsm8k",
+        "magpie",
+        "nemotron",
+        "open-perfectblend",
+        "hermes-fc",
+    )
+
+
+@pytest.mark.parametrize("dataset_name", _REGEN_SUPPORTED_DATASETS)
+def test_builtin_dataset_requires_regeneration_when_disabled(dataset_name):
+    with pytest.raises(ValueError, match="requires regenerate_responses=True"):
+        _SpeculativeDecodingTrainer(
+            verifier_model="pvc://test-pvc/model",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name=dataset_name,
+            regenerate_responses=False,
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": 1},
+            config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        )
+
+
+@pytest.mark.parametrize("dataset_name", _REGEN_SUPPORTED_DATASETS)
+def test_builtin_dataset_is_valid_with_regeneration(dataset_name):
+    trainer = _SpeculativeDecodingTrainer(
+        verifier_model="pvc://test-pvc/model",
+        mode=SpeculatorMode.DATA_ONLY,
+        dataset_name=dataset_name,
+        regenerate_responses=True,
+        output_dir="pvc://test-pvc/output",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    assert trainer.dataset_name == dataset_name
+    assert trainer.regenerate_responses is True
+
+
+def test_pvc_dataset_is_valid_without_regeneration():
+    trainer = _SpeculativeDecodingTrainer(
+        verifier_model="pvc://test-pvc/model",
+        mode=SpeculatorMode.DATA_ONLY,
+        dataset_name="pvc://test-pvc/data.jsonl",
+        regenerate_responses=False,
+        output_dir="pvc://test-pvc/output",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    assert trainer.dataset_name == "pvc://test-pvc/data.jsonl"
+    assert trainer.regenerate_responses is False
+
+
+def test_pvc_dataset_is_not_a_regeneration_preset():
+    with pytest.raises(ValueError, match="requires dataset_name to be a built-in preset"):
+        _SpeculativeDecodingTrainer(
+            verifier_model="pvc://test-pvc/model",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name="pvc://test-pvc/data.jsonl",
+            regenerate_responses=True,
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": 1},
+            config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        )
+
+
 def test_data_only_requires_output_dir():
     """Test that DATA_ONLY mode requires output_dir."""
     print("Executing test: DATA_ONLY mode requires output_dir")
@@ -1417,12 +1498,8 @@ def test_data_only_script_passes_world_size_and_rank():
     print("test execution complete")
 
 
-def test_data_only_script_embeds_datagen_script():
-    """Test that DATA_ONLY generated script embeds data_generation_offline.py as base64."""
-    print("Executing test: DATA_ONLY script embeds datagen script")
-
-    import base64
-
+def test_data_only_script_uses_speculators_cli():
+    """Test that DATA_ONLY invokes the packaged offline-generation command."""
     trainer = SpeculativeDecodingTrainer(
         verifier_model="meta-llama/Llama-3.1-8B-Instruct",
         mode=SpeculatorMode.DATA_ONLY,
@@ -1436,29 +1513,17 @@ def test_data_only_script_embeds_datagen_script():
     script = _render_speculator_training_script(trainer)
     compile(script, "<test>", "exec")
 
-    assert "_DATAGEN_SCRIPT_B64" in script
-    assert "base64.b64decode(_DATAGEN_SCRIPT_B64)" in script
-    assert "/tmp/data_generation_offline.py" in script
-
-    b64_line = [line for line in script.split("\n") if line.startswith("_DATAGEN_SCRIPT_B64")][0]
-    b64_value = b64_line.split('"')[1]
-    decoded = base64.b64decode(b64_value).decode("utf-8")
-    assert "generate_hidden_states_async" in decoded
-    assert "hidden_states_path, _ = await generate_hidden_states_async(" in decoded
-    assert "from speculators.train.data import build_client_item" in decoded
-    assert "dataset_item = dataset[i]" in decoded
-    assert "build_client_item(dataset_item)" in decoded
-    assert "def generate_offline_data(" in decoded
-    assert 'if __name__ == "__main__":' in decoded
-    assert "typer.run(generate_offline_data)" in decoded
-
-    print("test execution complete")
+    assert '"-m"' in script
+    assert '"speculators"' in script
+    assert '"generate-offline-data"' in script
+    assert '"--preprocessed-data"' in script
+    assert '"--output"' in script
+    assert "_DATAGEN_SCRIPT_B64" not in script
+    assert "/tmp/data_generation_offline.py" not in script
 
 
-def test_data_only_regeneration_script_has_typer_entrypoint():
-    """Ensure the embedded response regeneration script runs when executed directly."""
-    import base64
-
+def test_data_only_regeneration_uses_speculators_cli():
+    """Test that response regeneration invokes the packaged Speculators command."""
     trainer = SpeculativeDecodingTrainer(
         verifier_model="Qwen/Qwen3-8B",
         mode=SpeculatorMode.DATA_ONLY,
@@ -1469,12 +1534,17 @@ def test_data_only_regeneration_script_has_typer_entrypoint():
         config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
     )
     script = _render_speculator_training_script(trainer)
-    regen_line = next(line for line in script.splitlines() if line.startswith("_REGEN_SCRIPT_B64"))
-    regen_script = base64.b64decode(regen_line.split('"')[1]).decode("utf-8")
 
-    compile(regen_script, "<response_regeneration.py>", "exec")
-    assert 'if __name__ == "__main__":' in regen_script
-    assert "typer.run(regenerate_responses)" in regen_script
+    assert '"-m"' in script
+    assert '"speculators"' in script
+    assert '"regenerate-responses"' in script
+    assert '"--endpoint"' in script
+    assert '"--dataset"' in script
+    assert '"--outfile"' in script
+    assert '"--limit"' in script
+    assert "_REGEN_SCRIPT_B64" not in script
+    assert "/tmp/response_regeneration.py" not in script
+    assert "Built-in response-regeneration datasets:" in script
 
 
 def test_data_progression_returns_callable():
@@ -2381,8 +2451,7 @@ def test_online_script_uses_on_missing_generate():
 
 
 def test_online_script_no_datagen_embedded():
-    """Test that ONLINE script does not embed data_generation_offline.py."""
-    print("Executing test: ONLINE script has no embedded datagen")
+    """Test that ONLINE uses packaged regeneration without embedded scripts."""
 
     trainer = SpeculativeDecodingTrainer(
         verifier_model="Qwen/Qwen3-8B",
@@ -2397,7 +2466,9 @@ def test_online_script_no_datagen_embedded():
     script = _render_speculator_training_script(trainer)
 
     assert "_DATAGEN_SCRIPT_B64" not in script
-    assert "_REGEN_SCRIPT_B64" in script
+    assert "_REGEN_SCRIPT_B64" not in script
+    assert '"generate-offline-data"' not in script
+    assert '"regenerate-responses"' in script
 
     print("test execution complete")
 
@@ -2640,7 +2711,10 @@ def test_offline_script_with_hidden_states_path():
 
     script = _render_speculator_training_script(trainer)
 
-    assert "hidden_states_path='/mnt/kubeflow-checkpoints/offline_output/hidden_states'" in script
+    assert (
+        script.count("hidden_states_path='/mnt/kubeflow-checkpoints/offline_output/hidden_states'")
+        == 2
+    )
 
     print("test execution complete")
 
@@ -2681,7 +2755,9 @@ def test_offline_script_skips_model_arg_with_hidden_states_path():
     script = _render_speculator_training_script(trainer)
 
     assert "if not hidden_states_path:" in script
-    assert '"--hidden-states-dir"' in script
+    assert "hidden_states_dir = hidden_states_path or os.path.join" in script
+    assert '"--output"' in script
+    assert '"--hidden-states-dir"' not in script
 
     print("test execution complete")
 
@@ -2881,8 +2957,8 @@ def test_dflash_remains_unsupported():
         )
 
 
-def test_train_only_script_uses_speculators_08_data_and_distributed_apis():
-    """TRAIN_ONLY renders the Speculators 0.8 data and distributed APIs."""
+def test_train_only_script_uses_speculators_data_and_distributed_apis():
+    """TRAIN_ONLY renders the Speculators data and distributed APIs."""
     trainer = SpeculativeDecodingTrainer(
         verifier_model="Qwen/Qwen3-8B",
         mode=SpeculatorMode.TRAIN_ONLY,
