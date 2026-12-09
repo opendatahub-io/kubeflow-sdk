@@ -225,16 +225,20 @@ class SpeculativeDecodingTrainer:
     Args:
         verifier_model: HuggingFace model ID (e.g. ``"meta-llama/Llama-3.1-8B-Instruct"``)
             or PVC URI (``pvc://<name>/<path>``) pointing to a pre-downloaded model.
-        mode: Training mode (TRAIN_ONLY or DATA_ONLY).
+        mode: Training mode (TRAIN_ONLY, DATA_ONLY, OFFLINE, or ONLINE).
         speculator_type: Draft model architecture (default: EAGLE3).
         hidden_states_path: PVC URI (``pvc://<name>/<path>``) to pre-extracted hidden states
             (required for TRAIN_ONLY).
         data_path: PVC URI (``pvc://<name>/<path>``) to preprocessed Arrow dataset
             (required for TRAIN_ONLY).
-        dataset_name: Dataset for hidden state extraction (required for DATA_ONLY).
-            Built-in names (``"magpie"``, ``"ultrachat"``, ``"gsm8k"``) or a PVC URI
-            pointing to a ``.json``/``.jsonl`` file (e.g. ``"pvc://shared/data/custom.jsonl"``).
-            HuggingFace dataset IDs and direct filesystem paths are not supported.
+        dataset_name: Source dataset for DATA_ONLY, OFFLINE, or ONLINE mode. If
+            ``regenerate_responses=True``, provide one built-in name:
+            ``"magpie"``, ``"ultrachat"``, or ``"gsm8k"``. If regeneration is disabled,
+            provide a PVC URI to a ``.json``/``.jsonl`` file in Speculators' supported
+            conversation or pre-tokenized format (for example,
+            ``"pvc://shared/data/custom.jsonl"``); bare built-in names are not accepted
+            by Speculators 0.9.0 preprocessing. Hugging Face IDs and direct filesystem
+            paths are not accepted by this SDK field.
         max_samples: Maximum number of dataset samples to use for data generation.
             Useful for quick testing. When ``None`` (default), all samples are used.
         epochs: Training epochs (default: 3).
@@ -262,9 +266,13 @@ class SpeculativeDecodingTrainer:
         env: Environment variables to set in training pods.
         output_dir: Directory for saving outputs. Supports PVC URIs
             (pvc://<name>/<path>). The SDK auto-mounts the volume and resolves the path.
-        regenerate_responses: When True, send dataset prompts to the verifier model
-            and use its responses instead of the original dataset responses before
-            preprocessing. Only supported in DATA_ONLY and OFFLINE modes (default: False).
+        regenerate_responses: When True, regenerate assistant responses with the verifier
+            through vLLM before preprocessing. In this mode, ``dataset_name`` must be one
+            of the built-in presets (``"magpie"``, ``"ultrachat"``, or ``"gsm8k"``); PVC
+            dataset files cannot be used. The generated ``regenerated_responses.jsonl`` is
+            saved under ``output_dir`` and then preprocessed. When False (default), use a
+            supported PVC JSON/JSONL ``dataset_name`` instead. Only supported in DATA_ONLY,
+            OFFLINE, and ONLINE modes.
         vllm_endpoint: URL of self-managed vLLM endpoint for hidden state extraction.
             Required for OFFLINE mode. Optional for DATA_ONLY mode (skips sidecar).
             Example: ``"http://vllm-verifier-svc:8000/v1"``.

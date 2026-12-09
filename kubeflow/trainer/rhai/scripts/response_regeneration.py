@@ -1072,3 +1072,7 @@ def regenerate_responses(
         )
     except KeyboardInterrupt:
         sys.exit(130)
+
+
+if __name__ == "__main__":
+    typer.run(regenerate_responses)

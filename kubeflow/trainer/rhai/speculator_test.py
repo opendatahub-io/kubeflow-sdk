@@ -1455,6 +1455,28 @@ def test_data_only_script_embeds_datagen_script():
     print("test execution complete")
 
 
+def test_data_only_regeneration_script_has_typer_entrypoint():
+    """Ensure the embedded response regeneration script runs when executed directly."""
+    import base64
+
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.DATA_ONLY,
+        dataset_name="ultrachat",
+        regenerate_responses=True,
+        output_dir="pvc://test-pvc/output",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+    script = _render_speculator_training_script(trainer)
+    regen_line = next(line for line in script.splitlines() if line.startswith("_REGEN_SCRIPT_B64"))
+    regen_script = base64.b64decode(regen_line.split('"')[1]).decode("utf-8")
+
+    compile(regen_script, "<response_regeneration.py>", "exec")
+    assert 'if __name__ == "__main__":' in regen_script
+    assert "typer.run(regenerate_responses)" in regen_script
+
+
 def test_data_progression_returns_callable():
     """Test that unified instrumentation in data_only mode returns valid tuple."""
     print("Executing test: Data progression instrumentation returns callable")
