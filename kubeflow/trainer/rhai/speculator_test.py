@@ -28,6 +28,7 @@ from kubeflow.trainer.rhai.speculator import (
     SpeculativeDecodingTrainer as _SpeculativeDecodingTrainer,
     SpeculatorConfig,
     SpeculatorMode,
+    SpeculatorsKwargs,
     SpeculatorType,
     VLLMSpeculativeConfig,
     _render_speculator_training_script,
@@ -58,6 +59,51 @@ def test_vllm_config_defaults():
     assert vllm.max_num_seqs is None
     assert vllm.to_dict() == {}
     assert config.vllm_speculative_config is None
+    assert config.preprocessing_kwargs.to_dict() == {}
+    assert config.training_kwargs.to_dict() == {}
+
+
+def test_speculators_kwargs_preserves_upstream_values():
+    options = SpeculatorsKwargs(skip_token_freq=False, minimum_valid_tokens=12)
+
+    assert options.to_dict() == {
+        "skip_token_freq": False,
+        "minimum_valid_tokens": 12,
+    }
+
+
+def test_speculator_config_requires_speculators_kwargs_objects():
+    with pytest.raises(ValueError, match="preprocessing_kwargs must be a SpeculatorsKwargs"):
+        SpeculatorConfig(preprocessing_kwargs={"skip_token_freq": False})
+
+
+def test_data_only_rejects_training_kwargs():
+    with pytest.raises(ValueError, match=r"config\.training_kwargs is only supported"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name="ultrachat",
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": 1},
+            config=SpeculatorConfig(
+                training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+            ),
+        )
+
+
+def test_train_only_rejects_preprocessing_kwargs():
+    with pytest.raises(ValueError, match=r"config\.preprocessing_kwargs is only supported"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            training_resources={"nvidia.com/gpu": 1},
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/data",
+            output_dir="pvc://test-pvc/output",
+            config=SpeculatorConfig(
+                preprocessing_kwargs=SpeculatorsKwargs(skip_token_freq=False),
+            ),
+        )
 
 
 @pytest.mark.parametrize(
@@ -1518,6 +1564,7 @@ def test_data_only_script_uses_speculators_cli():
     assert '"generate-offline-data"' in script
     assert '"--preprocessed-data"' in script
     assert '"--output"' in script
+    assert "preprocessing_kwargs={}" in script
     assert "_DATAGEN_SCRIPT_B64" not in script
     assert "/tmp/data_generation_offline.py" not in script
 
@@ -2248,7 +2295,10 @@ def test_train_only_script_contains_vocab_mapping_logic():
         hidden_states_path="pvc://test-pvc/hidden_states",
         data_path="pvc://test-pvc/arrow_dataset",
         output_dir="pvc://test-pvc/output",
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 16, 29, 31],
+            training_kwargs=SpeculatorsKwargs(gradient_checkpointing=True),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -2257,8 +2307,13 @@ def test_train_only_script_contains_vocab_mapping_logic():
     assert "build_vocab_mappings_from_distribution" in script
     assert "d2t_path = Path(data_path)" in script
     assert "t2d_path = Path(data_path)" in script
+    assert "if token_freq_path.exists():" in script
+    assert "Using full verifier vocabulary" in script
+    assert "resolved_draft_vocab = target_vocab_size" in script
     assert '"d2t": d2t' in script
     assert '"t2d": t2d' in script
+    assert "training_kwargs={'gradient_checkpointing': True}" in script
+    assert "trainer_config_kwargs.update(training_kwargs or {})" in script
 
     print("test execution complete")
 
@@ -2506,7 +2561,14 @@ def test_online_script_contains_preprocessing():
         output_dir="pvc://test-pvc/output",
         training_resources={"nvidia.com/gpu": 2},
         vllm_resources={"nvidia.com/gpu": 1},
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 16, 29, 31],
+            preprocessing_kwargs=SpeculatorsKwargs(
+                skip_token_freq=False,
+                minimum_valid_tokens=12,
+            ),
+            training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -2514,6 +2576,20 @@ def test_online_script_contains_preprocessing():
     assert "load_and_preprocess_dataset" in script
     assert "token_freq" in script
     assert "save_to_disk" in script
+    assert "preprocessing_kwargs={'skip_token_freq': False, 'minimum_valid_tokens': 12}" in script
+    assert "training_kwargs={'optimizer': 'muon'}" in script
+    assert "preprocess_kwargs = dict(preprocessing_kwargs or {})" in script
+    assert "preprocess_kwargs.update(" in script
+    assert 'preprocess_kwargs["token_freq_path"]' in script
+    assert "trainer_config_kwargs.update(training_kwargs or {})" in script
+    preprocess_start = script.index("def _preprocess_dataset(")
+    preprocess_end = script.index("\ndef _setup_eagle3_model(", preprocess_start)
+    preprocess_code = script[preprocess_start:preprocess_end]
+    assert 'preprocess_kwargs.get("skip_token_freq", True)' in preprocess_code
+    assert (
+        'preprocess_kwargs["token_freq_path"] = os.path.join(data_dir, "token_freq.pt")'
+        in preprocess_code
+    )
 
     print("test execution complete")
 
@@ -2706,7 +2782,11 @@ def test_offline_script_with_hidden_states_path():
         vllm_endpoint="http://vllm-svc:8000/v1",
         hidden_states_path="pvc://shared/offline_output/hidden_states",
         training_resources={"nvidia.com/gpu": 2},
-        config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 35]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 18, 33, 35],
+            preprocessing_kwargs=SpeculatorsKwargs(skip_token_freq=False),
+            training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -2715,7 +2795,8 @@ def test_offline_script_with_hidden_states_path():
         script.count("hidden_states_path='/mnt/kubeflow-checkpoints/offline_output/hidden_states'")
         == 2
     )
-
+    assert "preprocessing_kwargs={'skip_token_freq': False}" in script
+    assert "training_kwargs={'optimizer': 'muon'}" in script
     print("test execution complete")
 
 
@@ -2987,14 +3068,17 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
     assert "type(model).get_trainer_kwargs(" in script
     assert 'loss_fn="kl_div"' in script
     assert 'loss_implementation="fused"' in script
-    assert "train_call_kwargs=train_call_kwargs" in script
-    assert "val_call_kwargs=val_call_kwargs" in script
+    assert '"train_call_kwargs": train_call_kwargs' in script
+    assert '"val_call_kwargs": val_call_kwargs' in script
+    assert "training_kwargs={}" in script
     assert (
         "correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size" in script
     )
 
-    trainer_config_start = script.index("config = TrainerConfig(")
-    trainer_config_end = script.index("\n    )", trainer_config_start)
+    trainer_config_start = script.index("trainer_config_kwargs = {")
+    trainer_config_end = script.index(
+        "config = TrainerConfig(**trainer_config_kwargs)", trainer_config_start
+    )
     trainer_config_block = script[trainer_config_start:trainer_config_end]
     assert "is_distributed=" not in trainer_config_block
     assert "local_rank=" not in trainer_config_block

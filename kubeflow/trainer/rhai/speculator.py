@@ -154,6 +154,32 @@ class VLLMSpeculativeConfig:
         return values
 
 
+@dataclass(init=False)
+class SpeculatorsKwargs:
+    """Raw keyword arguments passed through to an upstream Speculators API.
+
+    Accepted option names depend on the installed Speculators version; the SDK does not
+    mirror or validate the upstream schema. Values must be JSON-serializable because they
+    are embedded in the generated training script.
+
+    Args:
+        **kwargs: Raw upstream keyword arguments.
+    """
+
+    _kwargs: dict[str, Any] = field(repr=False)
+
+    def __init__(self, **kwargs: Any) -> None:
+        try:
+            json.dumps(kwargs, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Speculators kwargs must be JSON-serializable.") from error
+        self._kwargs = kwargs
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a copy of the configured upstream keyword arguments."""
+        return dict(self._kwargs)
+
+
 def _merge_speculative_config(defaults: dict[str, Any], overrides: dict[str, Any]) -> None:
     """Recursively merge user overrides into the runtime's extraction config."""
     for name, value in overrides.items():
@@ -189,6 +215,10 @@ class SpeculatorConfig:
         resume_from_checkpoint: Resume training from an existing checkpoint (default: False).
         datagen_concurrency: Number of concurrent requests to vLLM for hidden state
             extraction (default: 4).
+        preprocessing_kwargs: Raw upstream preprocessing kwargs for DATA_ONLY, OFFLINE,
+            and ONLINE modes.
+        training_kwargs: Raw upstream ``TrainerConfig`` kwargs for TRAIN_ONLY, OFFLINE,
+            and ONLINE modes. They override matching SDK-generated trainer arguments.
         target_layer_ids: Specific layer IDs for hidden state extraction. When ``None``,
             auto-selected from the verifier model architecture.
         from_pretrained: Path to a pretrained draft model to resume training from.
@@ -211,12 +241,17 @@ class SpeculatorConfig:
     log_freq: int = 1
     resume_from_checkpoint: bool = False
     datagen_concurrency: int = 4
+    preprocessing_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
+    training_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
     target_layer_ids: list[int] | None = None
     from_pretrained: str | None = None
     vllm_speculative_config: VLLMSpeculativeConfig | None = None
 
     def __post_init__(self) -> None:
         """Validate the nested vLLM configuration."""
+        for name in ("preprocessing_kwargs", "training_kwargs"):
+            if not isinstance(getattr(self, name), SpeculatorsKwargs):
+                raise ValueError(f"{name} must be a SpeculatorsKwargs object.")
         if self.vllm_speculative_config is not None and not isinstance(
             self.vllm_speculative_config, VLLMSpeculativeConfig
         ):
@@ -253,8 +288,9 @@ class SpeculativeDecodingTrainer:
         lr: Learning rate (default: 1e-4).
         total_seq_len: Maximum sequence length for dataset preprocessing and training
             (default: 8192).
-        draft_vocab_size: Vocabulary size for the draft model. When ``None`` (default),
-            auto-computed as ``min(8192, verifier_vocab_size)``.
+        draft_vocab_size: Vocabulary size for the draft model. Reduced-vocabulary
+            mappings require token-frequency statistics or existing mappings. If those
+            are unavailable, the full verifier vocabulary is used.
         training_resources: Resources for the training container. Maps to
             ``resources_per_node`` in the CRD. Example:
             ``{"nvidia.com/gpu": 2, "memory": "64Gi", "cpu": "4"}``.
@@ -341,6 +377,21 @@ class SpeculativeDecodingTrainer:
                 f"Speculator type '{self.speculator_type.value}' is not yet supported. "
                 f"Currently only '{SpeculatorType.EAGLE3.value}' is supported."
             )
+
+        if self.config is not None:
+            if self.mode == SpeculatorMode.DATA_ONLY and self.config.training_kwargs.to_dict():
+                raise ValueError(
+                    "config.training_kwargs is only supported in TRAIN_ONLY, OFFLINE, "
+                    "and ONLINE modes."
+                )
+            if (
+                self.mode == SpeculatorMode.TRAIN_ONLY
+                and self.config.preprocessing_kwargs.to_dict()
+            ):
+                raise ValueError(
+                    "config.preprocessing_kwargs is only supported in DATA_ONLY, OFFLINE, "
+                    "and ONLINE modes."
+                )
 
         _uses_external_vllm = self.vllm_endpoint is not None
 
@@ -784,6 +835,7 @@ def _preprocess_dataset(
     total_seq_len: int,
     max_samples: int | None = None,
     render_endpoint: str | None = None,
+    preprocessing_kwargs: dict | None = None,
 ) -> int:
     """Preprocess dataset and save to disk. Shared helper injected via inspect.getsource().
 
@@ -803,17 +855,25 @@ def _preprocess_dataset(
         f"[Kubeflow] Preprocessing dataset '{dataset_name}' (seq_len={total_seq_len})", flush=True
     )
 
-    token_freq_path = os.path.join(data_dir, "token_freq.pt")
-    preprocess_kwargs = {
-        "target_model_path": verifier_model,
-        "train_data_paths": [dataset_name],
-        "seq_length": total_seq_len,
-        "token_freq_path": token_freq_path,
-    }
+    preprocess_kwargs = dict(preprocessing_kwargs or {})
+    preprocess_kwargs.update(
+        {
+            "target_model_path": verifier_model,
+            "train_data_paths": [dataset_name],
+            "seq_length": total_seq_len,
+        }
+    )
     if max_samples is not None:
         preprocess_kwargs["max_samples"] = max_samples
     if render_endpoint is not None:
         preprocess_kwargs["render_endpoint"] = render_endpoint
+    skip_token_freq = preprocess_kwargs.get("skip_token_freq", True)
+    if not isinstance(skip_token_freq, bool):
+        raise ValueError("preprocessing_kwargs['skip_token_freq'] must be a bool.")
+    if skip_token_freq:
+        preprocess_kwargs.pop("token_freq_path", None)
+    else:
+        preprocess_kwargs["token_freq_path"] = os.path.join(data_dir, "token_freq.pt")
     dataset, processor = load_and_preprocess_dataset(**preprocess_kwargs)
     dataset.save_to_disk(data_dir)
     print(
@@ -865,24 +925,36 @@ def _setup_eagle3_model(
 
     d2t_path = Path(data_path) / "d2t.npy"
     t2d_path = Path(data_path) / "t2d.npy"
+    token_freq_path = Path(data_path) / "token_freq.pt"
 
     if not (d2t_path.exists() and t2d_path.exists()) and rank == 0:
-        resolved_draft_vocab = draft_vocab_size or min(8192, target_vocab_size)
-        token_freq_path = Path(data_path) / "token_freq.pt"
-        token_freq_dict = torch.load(str(token_freq_path), weights_only=True)
-        d2t, t2d = build_vocab_mappings_from_distribution(
-            token_freq_dict=token_freq_dict,
-            draft_vocab_size=resolved_draft_vocab,
-            target_vocab_size=target_vocab_size,
-        )
-        np.save(str(d2t_path), d2t.cpu().numpy())
-        np.save(str(t2d_path), t2d.cpu().numpy())
+        if token_freq_path.exists():
+            resolved_draft_vocab = draft_vocab_size or min(8192, target_vocab_size)
+            token_freq_dict = torch.load(str(token_freq_path), weights_only=True)
+            d2t, t2d = build_vocab_mappings_from_distribution(
+                token_freq_dict=token_freq_dict,
+                draft_vocab_size=resolved_draft_vocab,
+                target_vocab_size=target_vocab_size,
+            )
+            np.save(str(d2t_path), d2t.cpu().numpy())
+            np.save(str(t2d_path), t2d.cpu().numpy())
+        else:
+            print(
+                f"[Kubeflow] Vocabulary frequencies not found at '{token_freq_path}'. "
+                f"Using full verifier vocabulary ({target_vocab_size} tokens).",
+                flush=True,
+            )
     if is_distributed:
         torch.distributed.barrier()
 
-    d2t = torch.from_numpy(np.load(str(d2t_path)))
-    t2d = torch.from_numpy(np.load(str(t2d_path)))
-    resolved_draft_vocab = len(d2t)
+    if d2t_path.exists() and t2d_path.exists():
+        d2t = torch.from_numpy(np.load(str(d2t_path)))
+        t2d = torch.from_numpy(np.load(str(t2d_path)))
+        resolved_draft_vocab = len(d2t)
+    else:
+        d2t = None
+        t2d = None
+        resolved_draft_vocab = target_vocab_size
 
     from_training_kwargs = {
         "draft_vocab_size": resolved_draft_vocab,
@@ -1047,6 +1119,7 @@ def _speculator_data_only(
     save_path: str,
     total_seq_len: int,
     max_samples: int | None = None,
+    preprocessing_kwargs: dict | None = None,
     vllm_endpoint: str = "http://localhost:8234/v1",
     concurrency: int = 4,
     regenerate_responses: bool = False,
@@ -1135,6 +1208,7 @@ def _speculator_data_only(
         total_seq_len,
         max_samples,
         render_endpoint=vllm_base,
+        preprocessing_kwargs=preprocessing_kwargs,
     )
 
     if "_start_data_progress_server" in globals():
@@ -1225,6 +1299,7 @@ def _speculator_train_only(
     resume_from_checkpoint: bool = False,
     from_pretrained: str | None = None,
     target_layer_ids: list[int] | None = None,
+    training_kwargs: dict | None = None,
 ) -> None:
     """Training function injected into pods via inspect.getsource().
 
@@ -1348,22 +1423,24 @@ def _speculator_train_only(
         loss_implementation="fused",
     )
 
-    config = TrainerConfig(
-        lr=lr,
-        num_epochs=epochs,
-        save_path=save_path,
-        resume_from_checkpoint=resume_from_checkpoint,
-        train_call_kwargs=train_call_kwargs,
-        val_call_kwargs=val_call_kwargs,
-        scheduler_type=scheduler_type,
-        scheduler_warmup_steps=scheduler_warmup_steps,
-        scheduler_total_steps=scheduler_total_steps,
-        scheduler_num_cosine_cycles=scheduler_num_cosine_cycles,
-        checkpoint_freq=checkpoint_freq,
-        save_best=save_best,
-        hidden_states_dtype=hs_dtype,
-        log_freq=log_freq,
-    )
+    trainer_config_kwargs = {
+        "lr": lr,
+        "num_epochs": epochs,
+        "save_path": save_path,
+        "resume_from_checkpoint": resume_from_checkpoint,
+        "train_call_kwargs": train_call_kwargs,
+        "val_call_kwargs": val_call_kwargs,
+        "scheduler_type": scheduler_type,
+        "scheduler_warmup_steps": scheduler_warmup_steps,
+        "scheduler_total_steps": scheduler_total_steps,
+        "scheduler_num_cosine_cycles": scheduler_num_cosine_cycles,
+        "checkpoint_freq": checkpoint_freq,
+        "save_best": save_best,
+        "hidden_states_dtype": hs_dtype,
+        "log_freq": log_freq,
+    }
+    trainer_config_kwargs.update(training_kwargs or {})
+    config = TrainerConfig(**trainer_config_kwargs)
 
     if resume_from_checkpoint and rank == 0:
         interrupted_path = Path(save_path) / "interrupted"
@@ -1404,6 +1481,7 @@ def _speculator_online(
     total_seq_len: int,
     draft_vocab_size: int | None = None,
     max_samples: int | None = None,
+    preprocessing_kwargs: dict | None = None,
     hidden_states_dtype: str = "bfloat16",
     num_layers: int = 1,
     ttt_steps: int = 3,
@@ -1421,6 +1499,7 @@ def _speculator_online(
     regenerate_responses: bool = False,
     from_pretrained: str | None = None,
     target_layer_ids: list[int] | None = None,
+    training_kwargs: dict | None = None,
     vllm_endpoint: str = "http://localhost:8234/v1",
     vllm_readiness_timeout_minutes: int = 60,
 ) -> None:
@@ -1481,6 +1560,7 @@ def _speculator_online(
         total_seq_len,
         max_samples,
         render_endpoint=vllm_base,
+        preprocessing_kwargs=preprocessing_kwargs,
     )
 
     if "_set_phase" in globals():
@@ -1568,22 +1648,24 @@ def _speculator_online(
         loss_implementation="fused",
     )
 
-    config = TrainerConfig(
-        lr=lr,
-        num_epochs=epochs,
-        save_path=output_dir,
-        resume_from_checkpoint=resume_from_checkpoint,
-        train_call_kwargs=train_call_kwargs,
-        val_call_kwargs=val_call_kwargs,
-        scheduler_type=scheduler_type,
-        scheduler_warmup_steps=scheduler_warmup_steps,
-        scheduler_total_steps=scheduler_total_steps,
-        scheduler_num_cosine_cycles=scheduler_num_cosine_cycles,
-        checkpoint_freq=checkpoint_freq,
-        save_best=save_best,
-        hidden_states_dtype=hs_dtype,
-        log_freq=log_freq,
-    )
+    trainer_config_kwargs = {
+        "lr": lr,
+        "num_epochs": epochs,
+        "save_path": output_dir,
+        "resume_from_checkpoint": resume_from_checkpoint,
+        "train_call_kwargs": train_call_kwargs,
+        "val_call_kwargs": val_call_kwargs,
+        "scheduler_type": scheduler_type,
+        "scheduler_warmup_steps": scheduler_warmup_steps,
+        "scheduler_total_steps": scheduler_total_steps,
+        "scheduler_num_cosine_cycles": scheduler_num_cosine_cycles,
+        "checkpoint_freq": checkpoint_freq,
+        "save_best": save_best,
+        "hidden_states_dtype": hs_dtype,
+        "log_freq": log_freq,
+    }
+    trainer_config_kwargs.update(training_kwargs or {})
+    config = TrainerConfig(**trainer_config_kwargs)
 
     if resume_from_checkpoint and rank == 0:
         from pathlib import Path
@@ -1792,6 +1874,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    save_path={resolved_output_dir!r},\n"
         f"    total_seq_len={trainer.total_seq_len!r},\n"
         f"    max_samples={trainer.max_samples!r},\n"
+        f"    preprocessing_kwargs={cfg.preprocessing_kwargs.to_dict()!r},\n"
         f"    vllm_endpoint={data_vllm_endpoint!r},\n"
         f"    concurrency={cfg.datagen_concurrency!r},\n"
         f"    regenerate_responses={trainer.regenerate_responses!r},\n"
@@ -1826,6 +1909,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    resume_from_checkpoint={cfg.resume_from_checkpoint!r},\n"
         f"    from_pretrained={cfg.from_pretrained!r},\n"
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
+        f"    training_kwargs={cfg.training_kwargs.to_dict()!r},\n"
         f")\n"
     )
 
@@ -1839,6 +1923,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    total_seq_len={trainer.total_seq_len!r},\n"
         f"    draft_vocab_size={trainer.draft_vocab_size!r},\n"
         f"    max_samples={trainer.max_samples!r},\n"
+        f"    preprocessing_kwargs={cfg.preprocessing_kwargs.to_dict()!r},\n"
         f"    hidden_states_dtype={cfg.hidden_states_dtype!r},\n"
         f"    num_layers={cfg.num_layers!r},\n"
         f"    ttt_steps={cfg.ttt_steps!r},\n"
@@ -1856,6 +1941,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    regenerate_responses={trainer.regenerate_responses!r},\n"
         f"    from_pretrained={cfg.from_pretrained!r},\n"
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
+        f"    training_kwargs={cfg.training_kwargs.to_dict()!r},\n"
         f"    vllm_endpoint={VLLM_SIDECAR_ENDPOINT!r},\n"
         f"    vllm_readiness_timeout_minutes={trainer.vllm_readiness_timeout_minutes!r},\n"
         f")\n"
