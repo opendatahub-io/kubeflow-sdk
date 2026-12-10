@@ -23,8 +23,8 @@ from kubeflow.trainer.rhai.speculator import (
     SpeculativeDecodingTrainer,
     SpeculatorConfig,
     SpeculatorMode,
-    SpeculatorType,
     SpeculatorsKwargs,
+    SpeculatorType,
     VLLMSpeculativeConfig,
 )
 from kubeflow.trainer.rhai.traininghub import TrainingHubAlgorithms, TrainingHubTrainer
