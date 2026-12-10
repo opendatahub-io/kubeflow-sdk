@@ -2974,6 +2974,8 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
 
     assert "from hs_connectors import FileTransfer" in script
     assert "from speculators.train.data import ArrowDataset, CollateFn" in script
+    assert "noise_transforms" not in script
+    assert "AddUniformNoise" not in script
     assert "FileTransfer(Path(hidden_states_path))" in script
     assert "train_ratio=0.9" in script
     assert 'split="train"' in script

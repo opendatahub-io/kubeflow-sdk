@@ -1247,7 +1247,6 @@ def _speculator_train_only(
     from speculators.train.distributed_batch_sampler import (
         MultipackDistributedBatchSamplerV2,
     )
-    from speculators.train.noise_transforms import AddUniformNoise
     from speculators.train.trainer import Trainer, TrainerConfig
     import torch
     from torch.utils.data import DataLoader
@@ -1304,7 +1303,6 @@ def _speculator_train_only(
         train_ratio=0.9,
         split="train",
         on_missing="skip",
-        transform=AddUniformNoise(),
         hidden_states_dtype=hs_dtype,
     )
     val_dataset = ArrowDataset(
