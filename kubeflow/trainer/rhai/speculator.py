@@ -70,6 +70,15 @@ class SpeculatorType(Enum):
 
 
 _SUPPORTED_DTYPES = {"bfloat16", "float16", "float32"}
+_REGEN_SUPPORTED_DATASETS = (
+    "sharegpt",
+    "ultrachat",
+    "gsm8k",
+    "magpie",
+    "nemotron",
+    "open-perfectblend",
+    "hermes-fc",
+)
 
 
 @dataclass(init=False)
@@ -145,6 +154,32 @@ class VLLMSpeculativeConfig:
         return values
 
 
+@dataclass(init=False)
+class SpeculatorsKwargs:
+    """Raw keyword arguments passed through to an upstream Speculators API.
+
+    Accepted option names depend on the installed Speculators version; the SDK does not
+    mirror or validate the upstream schema. Values must be JSON-serializable because they
+    are embedded in the generated training script.
+
+    Args:
+        **kwargs: Raw upstream keyword arguments.
+    """
+
+    _kwargs: dict[str, Any] = field(repr=False)
+
+    def __init__(self, **kwargs: Any) -> None:
+        try:
+            json.dumps(kwargs, allow_nan=False)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Speculators kwargs must be JSON-serializable.") from error
+        self._kwargs = kwargs
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a copy of the configured upstream keyword arguments."""
+        return dict(self._kwargs)
+
+
 def _merge_speculative_config(defaults: dict[str, Any], overrides: dict[str, Any]) -> None:
     """Recursively merge user overrides into the runtime's extraction config."""
     for name, value in overrides.items():
@@ -180,6 +215,10 @@ class SpeculatorConfig:
         resume_from_checkpoint: Resume training from an existing checkpoint (default: False).
         datagen_concurrency: Number of concurrent requests to vLLM for hidden state
             extraction (default: 4).
+        preprocessing_kwargs: Raw upstream preprocessing kwargs for DATA_ONLY, OFFLINE,
+            and ONLINE modes.
+        training_kwargs: Raw upstream ``TrainerConfig`` kwargs for TRAIN_ONLY, OFFLINE,
+            and ONLINE modes. They override matching SDK-generated trainer arguments.
         target_layer_ids: Specific layer IDs for hidden state extraction. When ``None``,
             auto-selected from the verifier model architecture.
         from_pretrained: Path to a pretrained draft model to resume training from.
@@ -202,12 +241,17 @@ class SpeculatorConfig:
     log_freq: int = 1
     resume_from_checkpoint: bool = False
     datagen_concurrency: int = 4
+    preprocessing_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
+    training_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
     target_layer_ids: list[int] | None = None
     from_pretrained: str | None = None
     vllm_speculative_config: VLLMSpeculativeConfig | None = None
 
     def __post_init__(self) -> None:
         """Validate the nested vLLM configuration."""
+        for name in ("preprocessing_kwargs", "training_kwargs"):
+            if not isinstance(getattr(self, name), SpeculatorsKwargs):
+                raise ValueError(f"{name} must be a SpeculatorsKwargs object.")
         if self.vllm_speculative_config is not None and not isinstance(
             self.vllm_speculative_config, VLLMSpeculativeConfig
         ):
@@ -225,32 +269,38 @@ class SpeculativeDecodingTrainer:
     Args:
         verifier_model: HuggingFace model ID (e.g. ``"meta-llama/Llama-3.1-8B-Instruct"``)
             or PVC URI (``pvc://<name>/<path>``) pointing to a pre-downloaded model.
-        mode: Training mode (TRAIN_ONLY or DATA_ONLY).
+        mode: Training mode (TRAIN_ONLY, DATA_ONLY, OFFLINE, or ONLINE).
         speculator_type: Draft model architecture (default: EAGLE3).
         hidden_states_path: PVC URI (``pvc://<name>/<path>``) to pre-extracted hidden states
             (required for TRAIN_ONLY).
         data_path: PVC URI (``pvc://<name>/<path>``) to preprocessed Arrow dataset
             (required for TRAIN_ONLY).
-        dataset_name: Dataset for hidden state extraction (required for DATA_ONLY).
-            Built-in names (``"magpie"``, ``"ultrachat"``, ``"gsm8k"``) or a PVC URI
-            pointing to a ``.json``/``.jsonl`` file (e.g. ``"pvc://shared/data/custom.jsonl"``).
-            HuggingFace dataset IDs and direct filesystem paths are not supported.
+        dataset_name: Source dataset for DATA_ONLY, OFFLINE, or ONLINE mode. With
+            ``regenerate_responses=True``, provide one built-in preset: ``"sharegpt"``,
+            ``"ultrachat"``, ``"gsm8k"``, ``"magpie"``, ``"nemotron"``,
+            ``"open-perfectblend"``, or ``"hermes-fc"``. With regeneration disabled,
+            provide a PVC JSON/JSONL URI in Speculators' supported conversation or
+            pre-tokenized format (for example, ``"pvc://shared/data/custom.jsonl"``).
+            Hugging Face IDs and direct filesystem paths are not accepted by this SDK field.
         max_samples: Maximum number of dataset samples to use for data generation.
             Useful for quick testing. When ``None`` (default), all samples are used.
         epochs: Training epochs (default: 3).
         lr: Learning rate (default: 1e-4).
-        total_seq_len: Maximum sequence length for dataset preprocessing,
-            vLLM context window, and training (default: 8192).
-        draft_vocab_size: Vocabulary size for the draft model. When ``None`` (default),
-            auto-computed as ``min(8192, verifier_vocab_size)``.
+        total_seq_len: Maximum sequence length for dataset preprocessing and training
+            (default: 8192).
+        draft_vocab_size: Vocabulary size for the draft model. Reduced-vocabulary
+            mappings require token-frequency statistics or existing mappings. If those
+            are unavailable, the full verifier vocabulary is used.
         training_resources: Resources for the training container. Maps to
             ``resources_per_node`` in the CRD. Example:
             ``{"nvidia.com/gpu": 2, "memory": "64Gi", "cpu": "4"}``.
         vllm_resources: Resources for the managed vLLM sidecar container. Required in
-            DATA_ONLY and ONLINE modes unless DATA_ONLY uses an external endpoint.
-            Example:
-            ``{"nvidia.com/gpu": 1, "memory": "96Gi", "cpu": "4"}``.
+            DATA_ONLY and ONLINE modes unless DATA_ONLY uses an external endpoint. The GPU
+            count is passed to the sidecar runtime for tensor-parallel configuration.
+            Example: ``{"nvidia.com/gpu": 2, "memory": "96Gi", "cpu": "4"}``.
         vllm_gpu_memory_utilization: Fraction of GPU memory for vLLM (default: 0.9).
+        vllm_max_model_len: Maximum context length for the managed vLLM sidecar. When
+            ``None`` (default), vLLM uses its default maximum model length.
         config: A ``SpeculatorConfig`` containing advanced speculator training and
             data-generation settings. To configure the managed vLLM sidecar, set its
             ``vllm_speculative_config`` field to a ``VLLMSpeculativeConfig`` instance;
@@ -260,9 +310,13 @@ class SpeculativeDecodingTrainer:
         env: Environment variables to set in training pods.
         output_dir: Directory for saving outputs. Supports PVC URIs
             (pvc://<name>/<path>). The SDK auto-mounts the volume and resolves the path.
-        regenerate_responses: When True, send dataset prompts to the verifier model
-            and use its responses instead of the original dataset responses before
-            preprocessing. Only supported in DATA_ONLY and OFFLINE modes (default: False).
+        regenerate_responses: When True, regenerate assistant responses with the verifier
+            through vLLM before preprocessing. ``dataset_name`` must be one of these
+            built-in presets: ``sharegpt``, ``ultrachat``, ``gsm8k``, ``magpie``,
+            ``nemotron``, ``open-perfectblend``, or ``hermes-fc``. The generated
+            ``regenerated_responses.jsonl`` is saved under ``output_dir`` and then
+            preprocessed. When False (default), provide an existing supported PVC
+            JSON/JSONL dataset. Only supported in DATA_ONLY, OFFLINE, and ONLINE modes.
         vllm_endpoint: URL of self-managed vLLM endpoint for hidden state extraction.
             Required for OFFLINE mode. Optional for DATA_ONLY mode (skips sidecar).
             Example: ``"http://vllm-verifier-svc:8000/v1"``.
@@ -289,6 +343,7 @@ class SpeculativeDecodingTrainer:
     draft_vocab_size: int | None = None
     vllm_resources: dict | None = None
     vllm_gpu_memory_utilization: float = 0.9
+    vllm_max_model_len: int | None = None
     config: SpeculatorConfig | None = None
     packages_to_install: list[str] | None = None
     pip_index_urls: list[str] = field(
@@ -322,6 +377,21 @@ class SpeculativeDecodingTrainer:
                 f"Speculator type '{self.speculator_type.value}' is not yet supported. "
                 f"Currently only '{SpeculatorType.EAGLE3.value}' is supported."
             )
+
+        if self.config is not None:
+            if self.mode == SpeculatorMode.DATA_ONLY and self.config.training_kwargs.to_dict():
+                raise ValueError(
+                    "config.training_kwargs is only supported in TRAIN_ONLY, OFFLINE, "
+                    "and ONLINE modes."
+                )
+            if (
+                self.mode == SpeculatorMode.TRAIN_ONLY
+                and self.config.preprocessing_kwargs.to_dict()
+            ):
+                raise ValueError(
+                    "config.preprocessing_kwargs is only supported in DATA_ONLY, OFFLINE, "
+                    "and ONLINE modes."
+                )
 
         _uses_external_vllm = self.vllm_endpoint is not None
 
@@ -374,18 +444,17 @@ class SpeculativeDecodingTrainer:
         ):
             raise ValueError(
                 f"dataset_name is required for {self.mode.name} mode. "
-                "Provide a built-in name ('magpie', 'ultrachat', 'gsm8k') or "
+                f"Provide a built-in name from {_REGEN_SUPPORTED_DATASETS} or "
                 "a PVC URI to a .json/.jsonl file (e.g. 'pvc://shared/data/custom.jsonl')."
             )
 
-        _builtin_datasets = ("magpie", "ultrachat", "gsm8k")
         if (
             self.dataset_name
             and not self.dataset_name.startswith(PVC_URI_SCHEME)
-            and self.dataset_name not in _builtin_datasets
+            and self.dataset_name not in _REGEN_SUPPORTED_DATASETS
         ):
             raise ValueError(
-                f"dataset_name must be a built-in name {_builtin_datasets} or a PVC URI "
+                f"dataset_name must be a built-in name {_REGEN_SUPPORTED_DATASETS} or a PVC URI "
                 f"to a .json/.jsonl file (e.g. 'pvc://shared/data/custom.jsonl'), "
                 f"got {self.dataset_name!r}."
             )
@@ -397,6 +466,18 @@ class SpeculativeDecodingTrainer:
             raise ValueError(
                 f"dataset_name PVC URI must point to a .json or .jsonl file, "
                 f"got {self.dataset_name!r}."
+            )
+
+        if (
+            self.mode in (SpeculatorMode.DATA_ONLY, SpeculatorMode.OFFLINE, SpeculatorMode.ONLINE)
+            and self.dataset_name in _REGEN_SUPPORTED_DATASETS
+            and not self.regenerate_responses
+        ):
+            raise ValueError(
+                f"Built-in dataset_name '{self.dataset_name}' requires "
+                "regenerate_responses=True. With regeneration disabled, provide a "
+                f"PVC JSON/JSONL URI in a supported format instead. Supported built-ins: "
+                f"{', '.join(_REGEN_SUPPORTED_DATASETS)}."
             )
 
         if (
@@ -472,16 +553,10 @@ class SpeculativeDecodingTrainer:
                 "regenerate_responses is only supported in DATA_ONLY, OFFLINE, and ONLINE modes."
             )
 
-        _regen_supported_datasets = ("magpie", "ultrachat", "gsm8k")
-        if self.regenerate_responses and self.dataset_name not in _regen_supported_datasets:
+        if self.regenerate_responses and self.dataset_name not in _REGEN_SUPPORTED_DATASETS:
             raise ValueError(
-                f"regenerate_responses requires dataset_name to be one of "
-                f"{_regen_supported_datasets}, got {self.dataset_name!r}. "
-                f"These are the only supported datasets for response regeneration: "
-                f"magpie (Magpie-Align/Magpie-Llama-3.1-Pro-300K-Filtered), "
-                f"ultrachat (HuggingFaceH4/ultrachat_200k), "
-                f"gsm8k (openai/gsm8k). "
-                f"PVC paths and other dataset names are not supported."
+                f"regenerate_responses requires dataset_name to be a built-in preset "
+                f"from {_REGEN_SUPPORTED_DATASETS}, got {self.dataset_name!r}."
             )
 
         if not isinstance(self.epochs, int) or self.epochs < 1:
@@ -528,15 +603,17 @@ class SpeculativeDecodingTrainer:
                 "Example: {'nvidia.com/gpu': 1, 'memory': '96Gi', 'cpu': '4'}"
             )
         if self.vllm_resources is not None:
+            raw_vllm_gpus = self.vllm_resources.get("nvidia.com/gpu", 1)
+            if isinstance(raw_vllm_gpus, bool):
+                raise ValueError("vllm_resources['nvidia.com/gpu'] must be a positive integer.")
             try:
-                vllm_gpus = int(self.vllm_resources.get("nvidia.com/gpu", 1))
+                vllm_gpus = int(raw_vllm_gpus)
             except (TypeError, ValueError) as error:
-                raise ValueError("vllm_resources['nvidia.com/gpu'] must be an integer.") from error
-            if vllm_gpus != 1:
                 raise ValueError(
-                    f"vLLM sidecar currently supports only 1 GPU, got {vllm_gpus}. "
-                    "Multi-GPU vLLM sidecar is not yet supported."
-                )
+                    "vllm_resources['nvidia.com/gpu'] must be a positive integer."
+                ) from error
+            if vllm_gpus < 1 or str(vllm_gpus) != str(raw_vllm_gpus).strip():
+                raise ValueError("vllm_resources['nvidia.com/gpu'] must be a positive integer.")
 
         if (
             isinstance(self.vllm_gpu_memory_utilization, bool)
@@ -547,6 +624,16 @@ class SpeculativeDecodingTrainer:
             raise ValueError(
                 "vllm_gpu_memory_utilization must be in range (0, 1.0], "
                 f"got {self.vllm_gpu_memory_utilization!r}."
+            )
+
+        if self.vllm_max_model_len is not None and (
+            isinstance(self.vllm_max_model_len, bool)
+            or not isinstance(self.vllm_max_model_len, int)
+            or self.vllm_max_model_len < 1
+        ):
+            raise ValueError(
+                "vllm_max_model_len must be a positive integer or None, "
+                f"got {self.vllm_max_model_len!r}."
             )
 
         if isinstance(self.vllm_readiness_timeout_minutes, bool) or not isinstance(
@@ -749,6 +836,8 @@ def _preprocess_dataset(
     data_dir: str,
     total_seq_len: int,
     max_samples: int | None = None,
+    render_endpoint: str | None = None,
+    preprocessing_kwargs: dict | None = None,
 ) -> int:
     """Preprocess dataset and save to disk. Shared helper injected via inspect.getsource().
 
@@ -768,15 +857,25 @@ def _preprocess_dataset(
         f"[Kubeflow] Preprocessing dataset '{dataset_name}' (seq_len={total_seq_len})", flush=True
     )
 
-    token_freq_path = os.path.join(data_dir, "token_freq.pt")
-    preprocess_kwargs = {
-        "target_model_path": verifier_model,
-        "train_data_paths": [dataset_name],
-        "seq_length": total_seq_len,
-        "token_freq_path": token_freq_path,
-    }
+    preprocess_kwargs = dict(preprocessing_kwargs or {})
+    preprocess_kwargs.update(
+        {
+            "target_model_path": verifier_model,
+            "train_data_paths": [dataset_name],
+            "seq_length": total_seq_len,
+        }
+    )
     if max_samples is not None:
         preprocess_kwargs["max_samples"] = max_samples
+    if render_endpoint is not None:
+        preprocess_kwargs["render_endpoint"] = render_endpoint
+    skip_token_freq = preprocess_kwargs.get("skip_token_freq", True)
+    if not isinstance(skip_token_freq, bool):
+        raise ValueError("preprocessing_kwargs['skip_token_freq'] must be a bool.")
+    if skip_token_freq:
+        preprocess_kwargs.pop("token_freq_path", None)
+    else:
+        preprocess_kwargs["token_freq_path"] = os.path.join(data_dir, "token_freq.pt")
     dataset, processor = load_and_preprocess_dataset(**preprocess_kwargs)
     dataset.save_to_disk(data_dir)
     print(
@@ -828,24 +927,36 @@ def _setup_eagle3_model(
 
     d2t_path = Path(data_path) / "d2t.npy"
     t2d_path = Path(data_path) / "t2d.npy"
+    token_freq_path = Path(data_path) / "token_freq.pt"
 
     if not (d2t_path.exists() and t2d_path.exists()) and rank == 0:
-        resolved_draft_vocab = draft_vocab_size or min(8192, target_vocab_size)
-        token_freq_path = Path(data_path) / "token_freq.pt"
-        token_freq_dict = torch.load(str(token_freq_path), weights_only=True)
-        d2t, t2d = build_vocab_mappings_from_distribution(
-            token_freq_dict=token_freq_dict,
-            draft_vocab_size=resolved_draft_vocab,
-            target_vocab_size=target_vocab_size,
-        )
-        np.save(str(d2t_path), d2t.cpu().numpy())
-        np.save(str(t2d_path), t2d.cpu().numpy())
+        if token_freq_path.exists():
+            resolved_draft_vocab = draft_vocab_size or min(8192, target_vocab_size)
+            token_freq_dict = torch.load(str(token_freq_path), weights_only=True)
+            d2t, t2d = build_vocab_mappings_from_distribution(
+                token_freq_dict=token_freq_dict,
+                draft_vocab_size=resolved_draft_vocab,
+                target_vocab_size=target_vocab_size,
+            )
+            np.save(str(d2t_path), d2t.cpu().numpy())
+            np.save(str(t2d_path), t2d.cpu().numpy())
+        else:
+            print(
+                f"[Kubeflow] Vocabulary frequencies not found at '{token_freq_path}'. "
+                f"Using full verifier vocabulary ({target_vocab_size} tokens).",
+                flush=True,
+            )
     if is_distributed:
         torch.distributed.barrier()
 
-    d2t = torch.from_numpy(np.load(str(d2t_path)))
-    t2d = torch.from_numpy(np.load(str(t2d_path)))
-    resolved_draft_vocab = len(d2t)
+    if d2t_path.exists() and t2d_path.exists():
+        d2t = torch.from_numpy(np.load(str(d2t_path)))
+        t2d = torch.from_numpy(np.load(str(t2d_path)))
+        resolved_draft_vocab = len(d2t)
+    else:
+        d2t = None
+        t2d = None
+        resolved_draft_vocab = target_vocab_size
 
     from_training_kwargs = {
         "draft_vocab_size": resolved_draft_vocab,
@@ -861,6 +972,17 @@ def _setup_eagle3_model(
     if target_layer_ids is not None:
         from_training_kwargs["target_layer_ids"] = target_layer_ids
     model = Eagle3DraftModel.from_training_args(verifier_config, **from_training_kwargs)
+
+    if target_layer_ids is not None:
+        # EAGLE3's FC layer is built for all four target layers, but the training
+        # dataset concatenates only the three input hidden-state layers.
+        correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size
+        if model.fc.in_features != correct_in_features:
+            model.fc = torch.nn.Linear(
+                correct_in_features,
+                verifier_config.hidden_size,
+                bias=False,
+            ).to(dtype=model.fc.weight.dtype)
 
     return model, verifier_config
 
@@ -959,22 +1081,21 @@ def _regenerate_responses(
         _set_phase("regenerating_responses", 5)  # noqa: F821
 
     print(f"[Kubeflow] Regenerating responses via vLLM endpoint '{vllm_endpoint}'", flush=True)
+    print(
+        "[Kubeflow] Built-in response-regeneration datasets: "
+        "sharegpt, ultrachat, gsm8k, magpie, nemotron, open-perfectblend, hermes-fc",
+        flush=True,
+    )
 
     os.makedirs(save_path, exist_ok=True)
     regen_output = str(Path(save_path) / "regenerated_responses.jsonl")
     chat_endpoint = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0] + "/v1/chat/completions"
 
-    regen_script_path = "/tmp/response_regeneration.py"
-    if not os.path.exists(regen_script_path):
-        import base64
-
-        regen_content = base64.b64decode(_REGEN_SCRIPT_B64).decode("utf-8")  # noqa: F821
-        with open(regen_script_path, "w") as f:
-            f.write(regen_content)
-
     regen_cmd = [
         sys.executable,
-        regen_script_path,
+        "-m",
+        "speculators",
+        "regenerate-responses",
         "--endpoint",
         chat_endpoint,
         "--dataset",
@@ -987,7 +1108,9 @@ def _regenerate_responses(
     print(f"[Kubeflow] Regenerating responses using dataset '{dataset_name}'", flush=True)
     regen_result = subprocess.run(regen_cmd, capture_output=False)
     if regen_result.returncode != 0:
-        raise RuntimeError(f"response_regeneration.py exited with code {regen_result.returncode}")
+        raise RuntimeError(
+            f"Speculators regenerate-responses exited with code {regen_result.returncode}"
+        )
     print(f"[Kubeflow] Responses saved to {regen_output}", flush=True)
     return regen_output
 
@@ -998,6 +1121,7 @@ def _speculator_data_only(
     save_path: str,
     total_seq_len: int,
     max_samples: int | None = None,
+    preprocessing_kwargs: dict | None = None,
     vllm_endpoint: str = "http://localhost:8234/v1",
     concurrency: int = 4,
     regenerate_responses: bool = False,
@@ -1017,7 +1141,7 @@ def _speculator_data_only(
     import subprocess
     import sys
 
-    hidden_states_dir = os.path.join(save_path, "hidden_states")
+    hidden_states_dir = hidden_states_path or os.path.join(save_path, "hidden_states")
     os.makedirs(save_path, exist_ok=True)
     os.makedirs(hidden_states_dir, exist_ok=True)
 
@@ -1056,7 +1180,8 @@ def _speculator_data_only(
     if not endpoint.endswith("/v1"):
         endpoint += "/v1"
     print(f"[Kubeflow] Using vLLM endpoint: {endpoint}", flush=True)
-    health = endpoint.rsplit("/v1", 1)[0] + "/health"
+    vllm_base = endpoint.rsplit("/v1", 1)[0]
+    health = vllm_base + "/health"
     _wait_for_vllm(health, timeout_minutes=vllm_readiness_timeout_minutes)
 
     if regenerate_responses:
@@ -1079,7 +1204,13 @@ def _speculator_data_only(
         _set_phase("preprocessing", 10)  # noqa: F821
 
     num_samples = _preprocess_dataset(
-        verifier_model, dataset_name, save_path, total_seq_len, max_samples
+        verifier_model,
+        dataset_name,
+        save_path,
+        total_seq_len,
+        max_samples,
+        render_endpoint=vllm_base,
+        preprocessing_kwargs=preprocessing_kwargs,
     )
 
     if "_start_data_progress_server" in globals():
@@ -1093,18 +1224,12 @@ def _speculator_data_only(
         flush=True,
     )
 
-    script_path = "/tmp/data_generation_offline.py"
-    if not os.path.exists(script_path):
-        import base64
-
-        script_content = base64.b64decode(_DATAGEN_SCRIPT_B64).decode("utf-8")  # noqa: F821
-        with open(script_path, "w") as f:
-            f.write(script_content)
-
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     datagen_cmd = [
         sys.executable,
-        script_path,
+        "-m",
+        "speculators",
+        "generate-offline-data",
         "--preprocessed-data",
         save_path,
         "--endpoint",
@@ -1120,8 +1245,6 @@ def _speculator_data_only(
     ]
     if not hidden_states_path:
         datagen_cmd.extend(["--model", verifier_model])
-    if hidden_states_path:
-        datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])
     if max_samples is not None:
         datagen_cmd.extend(["--max-samples", str(max_samples)])
     print(
@@ -1130,7 +1253,9 @@ def _speculator_data_only(
     )
     result = subprocess.run(datagen_cmd, capture_output=False)
     if result.returncode != 0:
-        raise RuntimeError(f"data_generation_offline.py exited with code {result.returncode}")
+        raise RuntimeError(
+            f"Speculators generate-offline-data exited with code {result.returncode}"
+        )
 
     if os.path.exists(incomplete_marker):
         try:
@@ -1176,6 +1301,7 @@ def _speculator_train_only(
     resume_from_checkpoint: bool = False,
     from_pretrained: str | None = None,
     target_layer_ids: list[int] | None = None,
+    training_kwargs: dict | None = None,
 ) -> None:
     """Training function injected into pods via inspect.getsource().
 
@@ -1184,18 +1310,29 @@ def _speculator_train_only(
     """
     import contextlib
     import os
+    from pathlib import Path
 
-    if "_set_phase" in globals():
-        _set_phase("initializing", 0)  # noqa: F821
+    from hs_connectors import FileTransfer
     from speculators.models.eagle3.data import shift_batch
-    from speculators.train.data import ArrowDataset, create_collate_fn
+    from speculators.train.data import ArrowDataset, CollateFn
+    from speculators.train.distributed import (
+        get_rank,
+        get_world_size,
+        is_distributed as speculators_is_distributed,
+        maybe_setup_distributed,
+    )
     from speculators.train.distributed_batch_sampler import (
         MultipackDistributedBatchSamplerV2,
     )
-    from speculators.train.noise_transforms import AddUniformNoise
     from speculators.train.trainer import Trainer, TrainerConfig
     import torch
     from torch.utils.data import DataLoader
+
+    if target_layer_ids is None:
+        raise ValueError("target_layer_ids is required for Eagle3 training.")
+
+    if "_set_phase" in globals():
+        _set_phase("initializing", 0)  # noqa: F821
 
     rank = int(os.environ.get("RANK", "0"))
     marker_name = f"{EXTRACTION_INCOMPLETE_MARKER}.rank-{rank}"  # noqa: F821
@@ -1207,12 +1344,9 @@ def _speculator_train_only(
             "Re-run data extraction (DATA_ONLY mode) before training."
         )
 
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    is_distributed = int(os.environ.get("WORLD_SIZE", 1)) > 1
-    if is_distributed:
-        torch.cuda.set_device(local_rank)
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl")
+    maybe_setup_distributed()
+    rank = get_rank()
+    is_distributed = speculators_is_distributed()
 
     model, verifier_config = _setup_eagle3_model(
         verifier_model=verifier_model,
@@ -1230,33 +1364,36 @@ def _speculator_train_only(
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
-    collate_fn = create_collate_fn(
+    collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
-        num_target_layers=len(target_layer_ids),
+        num_target_layers=len(target_layer_ids) - 1,
         dtype=hs_dtype,
+        preprocess=shift_batch,
     )
 
+    hs_transfer = FileTransfer(Path(hidden_states_path))
     train_dataset = ArrowDataset(
         max_len=max_len,
         datapath=data_path,
-        hidden_states_path=hidden_states_path,
-        split_ratio=0.9,
+        transfer=hs_transfer,
+        train_ratio=0.9,
+        split="train",
         on_missing="skip",
-        transform=AddUniformNoise(),
         hidden_states_dtype=hs_dtype,
     )
     val_dataset = ArrowDataset(
         max_len=max_len,
         datapath=data_path,
-        hidden_states_path=hidden_states_path,
-        split_ratio=-0.1,
+        transfer=hs_transfer,
+        train_ratio=0.9,
+        split="val",
         on_missing="skip",
         hidden_states_dtype=hs_dtype,
     )
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    rank = int(os.environ.get("RANK", 0))
+    world_size = get_world_size()
+    rank = get_rank()
 
     train_batch_sampler = MultipackDistributedBatchSamplerV2(
         batch_max_length=max_len,
@@ -1281,28 +1418,33 @@ def _speculator_train_only(
     with contextlib.suppress(NameError):
         _set_steps_per_epoch(len(train_loader))  # noqa: F821
 
-    config = TrainerConfig(
-        lr=lr,
-        num_epochs=epochs,
-        save_path=save_path,
-        resume_from_checkpoint=resume_from_checkpoint,
-        is_distributed=is_distributed,
-        local_rank=local_rank,
-        train_call_kwargs={"shift_fn": shift_batch},
-        val_call_kwargs={"shift_fn": shift_batch},
-        scheduler_type=scheduler_type,
-        scheduler_warmup_steps=scheduler_warmup_steps,
-        scheduler_total_steps=scheduler_total_steps,
-        scheduler_num_cosine_cycles=scheduler_num_cosine_cycles,
-        checkpoint_freq=checkpoint_freq,
-        save_best=save_best,
-        hidden_states_dtype=hs_dtype,
-        log_freq=log_freq,
+    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(
+        ttt_steps=ttt_steps,
+        ttt_step_loss_decay=1.0,
+        loss_fn="kl_div",
+        loss_implementation="fused",
     )
 
-    if resume_from_checkpoint and rank == 0:
-        from pathlib import Path
+    trainer_config_kwargs = {
+        "lr": lr,
+        "num_epochs": epochs,
+        "save_path": save_path,
+        "resume_from_checkpoint": resume_from_checkpoint,
+        "train_call_kwargs": train_call_kwargs,
+        "val_call_kwargs": val_call_kwargs,
+        "scheduler_type": scheduler_type,
+        "scheduler_warmup_steps": scheduler_warmup_steps,
+        "scheduler_total_steps": scheduler_total_steps,
+        "scheduler_num_cosine_cycles": scheduler_num_cosine_cycles,
+        "checkpoint_freq": checkpoint_freq,
+        "save_best": save_best,
+        "hidden_states_dtype": hs_dtype,
+        "log_freq": log_freq,
+    }
+    trainer_config_kwargs.update(training_kwargs or {})
+    config = TrainerConfig(**trainer_config_kwargs)
 
+    if resume_from_checkpoint and rank == 0:
         interrupted_path = Path(save_path) / "interrupted"
         if interrupted_path.exists():
             import shutil
@@ -1341,6 +1483,7 @@ def _speculator_online(
     total_seq_len: int,
     draft_vocab_size: int | None = None,
     max_samples: int | None = None,
+    preprocessing_kwargs: dict | None = None,
     hidden_states_dtype: str = "bfloat16",
     num_layers: int = 1,
     ttt_steps: int = 3,
@@ -1358,6 +1501,7 @@ def _speculator_online(
     regenerate_responses: bool = False,
     from_pretrained: str | None = None,
     target_layer_ids: list[int] | None = None,
+    training_kwargs: dict | None = None,
     vllm_endpoint: str = "http://localhost:8234/v1",
     vllm_readiness_timeout_minutes: int = 60,
 ) -> None:
@@ -1373,24 +1517,34 @@ def _speculator_online(
     import contextlib
     import os
 
+    if target_layer_ids is None:
+        raise ValueError("target_layer_ids is required for Eagle3 training.")
+
     if "_set_phase" in globals():
         _set_phase("waiting_for_vllm", 3)  # noqa: F821
 
-    health = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0] + "/health"
+    vllm_base = vllm_endpoint.rstrip("/").rsplit("/v1", 1)[0]
+    health = vllm_base + "/health"
     _wait_for_vllm(health, timeout_minutes=vllm_readiness_timeout_minutes)
 
-    rank = int(os.environ.get("RANK", 0))
+    from speculators.train.distributed import (
+        get_rank,
+        get_world_size,
+        is_distributed as speculators_is_distributed,
+        maybe_setup_distributed,
+    )
+    import torch
+
+    maybe_setup_distributed()
+    rank = get_rank()
+    is_distributed = speculators_is_distributed()
 
     if regenerate_responses:
         if rank == 0:
             dataset_name = _regenerate_responses(
                 dataset_name, output_dir, vllm_endpoint, max_samples
             )
-        if int(os.environ.get("WORLD_SIZE", 1)) > 1:
-            import torch
-
-            if not torch.distributed.is_initialized():
-                torch.distributed.init_process_group(backend="nccl")
+        if is_distributed:
             torch.distributed.barrier()
         if rank != 0:
             regen_output = os.path.join(output_dir, "regenerated_responses.jsonl")
@@ -1401,24 +1555,25 @@ def _speculator_online(
         _set_phase("preprocessing", 8)  # noqa: F821
 
     data_dir = os.path.join(output_dir, "data")
-    _preprocess_dataset(verifier_model, dataset_name, data_dir, total_seq_len, max_samples)
+    _preprocess_dataset(
+        verifier_model,
+        dataset_name,
+        data_dir,
+        total_seq_len,
+        max_samples,
+        render_endpoint=vllm_base,
+        preprocessing_kwargs=preprocessing_kwargs,
+    )
 
     if "_set_phase" in globals():
         _set_phase("setting_up_model", 12)  # noqa: F821
 
     from speculators.models.eagle3.data import shift_batch
-    from speculators.train.data import ArrowDataset, create_collate_fn
+    from speculators.train.data import ArrowDataset, CollateFn
     from speculators.train.trainer import Trainer, TrainerConfig
-    import torch
     from torch.utils.data import DataLoader
     from torch.utils.data.distributed import DistributedSampler
 
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    is_distributed = int(os.environ.get("WORLD_SIZE", 1)) > 1
-    if is_distributed:
-        torch.cuda.set_device(local_rank)
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl")
     model, verifier_config = _setup_eagle3_model(
         verifier_model=verifier_model,
         data_path=data_dir,
@@ -1435,11 +1590,12 @@ def _speculator_online(
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
-    collate_fn = create_collate_fn(
+    collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
-        num_target_layers=len(target_layer_ids),
+        num_target_layers=len(target_layer_ids) - 1,
         dtype=hs_dtype,
+        preprocess=shift_batch,
     )
 
     train_dataset = ArrowDataset(
@@ -1447,7 +1603,8 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        split_ratio=0.9,
+        train_ratio=0.9,
+        split="train",
         hidden_states_dtype=hs_dtype,
     )
     val_dataset = ArrowDataset(
@@ -1455,12 +1612,13 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        split_ratio=-0.1,
+        train_ratio=0.9,
+        split="val",
         hidden_states_dtype=hs_dtype,
     )
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    rank = int(os.environ.get("RANK", 0))
+    world_size = get_world_size()
+    rank = get_rank()
 
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
     val_sampler = DistributedSampler(
@@ -1485,24 +1643,31 @@ def _speculator_online(
     with contextlib.suppress(NameError):
         _set_steps_per_epoch(len(train_loader))  # noqa: F821
 
-    config = TrainerConfig(
-        lr=lr,
-        num_epochs=epochs,
-        save_path=output_dir,
-        resume_from_checkpoint=resume_from_checkpoint,
-        is_distributed=is_distributed,
-        local_rank=local_rank,
-        train_call_kwargs={"shift_fn": shift_batch},
-        val_call_kwargs={"shift_fn": shift_batch},
-        scheduler_type=scheduler_type,
-        scheduler_warmup_steps=scheduler_warmup_steps,
-        scheduler_total_steps=scheduler_total_steps,
-        scheduler_num_cosine_cycles=scheduler_num_cosine_cycles,
-        checkpoint_freq=checkpoint_freq,
-        save_best=save_best,
-        hidden_states_dtype=hs_dtype,
-        log_freq=log_freq,
+    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(
+        ttt_steps=ttt_steps,
+        ttt_step_loss_decay=1.0,
+        loss_fn="kl_div",
+        loss_implementation="fused",
     )
+
+    trainer_config_kwargs = {
+        "lr": lr,
+        "num_epochs": epochs,
+        "save_path": output_dir,
+        "resume_from_checkpoint": resume_from_checkpoint,
+        "train_call_kwargs": train_call_kwargs,
+        "val_call_kwargs": val_call_kwargs,
+        "scheduler_type": scheduler_type,
+        "scheduler_warmup_steps": scheduler_warmup_steps,
+        "scheduler_total_steps": scheduler_total_steps,
+        "scheduler_num_cosine_cycles": scheduler_num_cosine_cycles,
+        "checkpoint_freq": checkpoint_freq,
+        "save_best": save_best,
+        "hidden_states_dtype": hs_dtype,
+        "log_freq": log_freq,
+    }
+    trainer_config_kwargs.update(training_kwargs or {})
+    config = TrainerConfig(**trainer_config_kwargs)
 
     if resume_from_checkpoint and rank == 0:
         from pathlib import Path
@@ -1659,23 +1824,10 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
     needs_regen = needs_data or needs_online
 
     if needs_regen:
-        import base64
-        from pathlib import Path
-
-        regen_script_path = Path(__file__).parent / "scripts" / "response_regeneration.py"
-        regen_b64 = base64.b64encode(regen_script_path.read_bytes()).decode("ascii")
-        script += f'_REGEN_SCRIPT_B64 = "{regen_b64}"\n\n'
         script += textwrap.dedent(inspect.getsource(_regenerate_responses))
         script += "\n\n"
 
     if needs_data:
-        import base64
-        from pathlib import Path
-
-        datagen_script_path = Path(__file__).parent / "scripts" / "data_generation_offline.py"
-        datagen_b64 = base64.b64encode(datagen_script_path.read_bytes()).decode("ascii")
-
-        script += f'_DATAGEN_SCRIPT_B64 = "{datagen_b64}"\n\n'
         script += textwrap.dedent(inspect.getsource(_speculator_data_only))
 
     if needs_train:
@@ -1715,11 +1867,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
 
     offline_hs_path = resolved_hidden_states if _uses_external_vllm else None
 
-    offline_train_hs_path = (
-        f"{resolved_output_dir}/hidden_states"
-        if trainer.mode == SpeculatorMode.OFFLINE
-        else resolved_hidden_states
-    )
+    offline_train_hs_path = resolved_hidden_states
 
     data_call = (
         f"_speculator_data_only(\n"
@@ -1728,6 +1876,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    save_path={resolved_output_dir!r},\n"
         f"    total_seq_len={trainer.total_seq_len!r},\n"
         f"    max_samples={trainer.max_samples!r},\n"
+        f"    preprocessing_kwargs={cfg.preprocessing_kwargs.to_dict()!r},\n"
         f"    vllm_endpoint={data_vllm_endpoint!r},\n"
         f"    concurrency={cfg.datagen_concurrency!r},\n"
         f"    regenerate_responses={trainer.regenerate_responses!r},\n"
@@ -1762,6 +1911,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    resume_from_checkpoint={cfg.resume_from_checkpoint!r},\n"
         f"    from_pretrained={cfg.from_pretrained!r},\n"
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
+        f"    training_kwargs={cfg.training_kwargs.to_dict()!r},\n"
         f")\n"
     )
 
@@ -1775,6 +1925,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    total_seq_len={trainer.total_seq_len!r},\n"
         f"    draft_vocab_size={trainer.draft_vocab_size!r},\n"
         f"    max_samples={trainer.max_samples!r},\n"
+        f"    preprocessing_kwargs={cfg.preprocessing_kwargs.to_dict()!r},\n"
         f"    hidden_states_dtype={cfg.hidden_states_dtype!r},\n"
         f"    num_layers={cfg.num_layers!r},\n"
         f"    ttt_steps={cfg.ttt_steps!r},\n"
@@ -1792,6 +1943,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    regenerate_responses={trainer.regenerate_responses!r},\n"
         f"    from_pretrained={cfg.from_pretrained!r},\n"
         f"    target_layer_ids={cfg.target_layer_ids!r},\n"
+        f"    training_kwargs={cfg.training_kwargs.to_dict()!r},\n"
         f"    vllm_endpoint={VLLM_SIDECAR_ENDPOINT!r},\n"
         f"    vllm_readiness_timeout_minutes={trainer.vllm_readiness_timeout_minutes!r},\n"
         f")\n"
@@ -1926,6 +2078,14 @@ def apply_speculator_sidecar_overrides(
         {"name": "SPECULATOR_VLLM_GPU_COUNT", "value": str(vllm_gpu_count)},
         {"name": "SPECULATOR_TARGET_LAYER_IDS", "value": layer_ids_str},
     ]
+
+    if trainer.vllm_max_model_len is not None:
+        sidecar_env.append(
+            {
+                "name": "SPECULATOR_MAX_MODEL_LEN",
+                "value": str(trainer.vllm_max_model_len),
+            }
+        )
 
     if cfg.vllm_speculative_config is not None:
         speculative_config: dict[str, Any] = {

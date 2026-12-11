@@ -23,6 +23,7 @@ from kubeflow.trainer.rhai.speculator import (
     SpeculativeDecodingTrainer,
     SpeculatorConfig,
     SpeculatorMode,
+    SpeculatorsKwargs,
     SpeculatorType,
     VLLMSpeculativeConfig,
 )
@@ -35,6 +36,7 @@ __all__ = (
     "SpeculatorConfig",
     "SpeculatorMode",
     "SpeculatorType",
+    "SpeculatorsKwargs",
     "VLLMSpeculativeConfig",
     "TrainingHubAlgorithms",
     "TrainingHubTrainer",

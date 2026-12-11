@@ -25,9 +25,11 @@ from kubeflow.trainer.rhai.instrumentation.speculator_progression import (
     _create_speculator_progression_instrumentation,
 )
 from kubeflow.trainer.rhai.speculator import (
-    SpeculativeDecodingTrainer,
+    _REGEN_SUPPORTED_DATASETS,
+    SpeculativeDecodingTrainer as _SpeculativeDecodingTrainer,
     SpeculatorConfig,
     SpeculatorMode,
+    SpeculatorsKwargs,
     SpeculatorType,
     VLLMSpeculativeConfig,
     _render_speculator_training_script,
@@ -36,6 +38,15 @@ from kubeflow.trainer.rhai.speculator import (
     get_trainer_cr_from_speculator_trainer,
 )
 from kubeflow.trainer.types import types
+
+
+class SpeculativeDecodingTrainer(_SpeculativeDecodingTrainer):
+    """Default preset-based fixtures to the supported regeneration flow."""
+
+    def __init__(self, *args, **kwargs):
+        if kwargs.get("dataset_name") in _REGEN_SUPPORTED_DATASETS:
+            kwargs.setdefault("regenerate_responses", True)
+        super().__init__(*args, **kwargs)
 
 
 def test_vllm_config_defaults():
@@ -48,6 +59,51 @@ def test_vllm_config_defaults():
     assert vllm.max_num_seqs is None
     assert vllm.to_dict() == {}
     assert config.vllm_speculative_config is None
+    assert config.preprocessing_kwargs.to_dict() == {}
+    assert config.training_kwargs.to_dict() == {}
+
+
+def test_speculators_kwargs_preserves_upstream_values():
+    options = SpeculatorsKwargs(skip_token_freq=False, minimum_valid_tokens=12)
+
+    assert options.to_dict() == {
+        "skip_token_freq": False,
+        "minimum_valid_tokens": 12,
+    }
+
+
+def test_speculator_config_requires_speculators_kwargs_objects():
+    with pytest.raises(ValueError, match="preprocessing_kwargs must be a SpeculatorsKwargs"):
+        SpeculatorConfig(preprocessing_kwargs={"skip_token_freq": False})
+
+
+def test_data_only_rejects_training_kwargs():
+    with pytest.raises(ValueError, match=r"config\.training_kwargs is only supported"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name="ultrachat",
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": 1},
+            config=SpeculatorConfig(
+                training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+            ),
+        )
+
+
+def test_train_only_rejects_preprocessing_kwargs():
+    with pytest.raises(ValueError, match=r"config\.preprocessing_kwargs is only supported"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            training_resources={"nvidia.com/gpu": 1},
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/data",
+            output_dir="pvc://test-pvc/output",
+            config=SpeculatorConfig(
+                preprocessing_kwargs=SpeculatorsKwargs(skip_token_freq=False),
+            ),
+        )
 
 
 @pytest.mark.parametrize(
@@ -122,6 +178,7 @@ def test_empty_vllm_config_sends_extraction_defaults():
     ]["template"]["spec"]
     env = {entry["name"]: entry["value"] for entry in pod_spec["initContainers"][0]["env"]}
 
+    assert "SPECULATOR_MAX_MODEL_LEN" not in env
     assert json.loads(env["SPECULATOR_VLLM_SPECULATIVE_CONFIG"]) == {
         "method": "extract_hidden_states",
         "num_speculative_tokens": 1,
@@ -147,6 +204,18 @@ def test_non_json_speculative_value_raises_native_serialization_error():
         apply_speculator_sidecar_overrides(trainer, [])
 
 
+@pytest.mark.parametrize("gpu_count", [0, -1, 1.5, True, "invalid"])
+def test_trainer_rejects_invalid_vllm_gpu_count(gpu_count):
+    with pytest.raises(ValueError, match=r"vllm_resources\['nvidia.com/gpu'\]"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name="ultrachat",
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": gpu_count},
+        )
+
+
 def test_speculator_trainer_keeps_vllm_settings_at_root():
     """Test legacy vLLM settings stay at the trainer root."""
     trainer = SpeculativeDecodingTrainer(
@@ -154,6 +223,7 @@ def test_speculator_trainer_keeps_vllm_settings_at_root():
         mode=SpeculatorMode.DATA_ONLY,
         vllm_resources={"nvidia.com/gpu": 1, "memory": "96Gi"},
         vllm_gpu_memory_utilization=0.85,
+        vllm_max_model_len=12288,
         vllm_readiness_timeout_minutes=120,
         training_resources={"nvidia.com/gpu": 1},
         dataset_name="ultrachat",
@@ -163,6 +233,7 @@ def test_speculator_trainer_keeps_vllm_settings_at_root():
 
     assert trainer.vllm_resources == {"nvidia.com/gpu": 1, "memory": "96Gi"}
     assert trainer.vllm_gpu_memory_utilization == 0.85
+    assert trainer.vllm_max_model_len == 12288
     assert trainer.vllm_readiness_timeout_minutes == 120
 
     script = _render_speculator_training_script(trainer)
@@ -181,6 +252,21 @@ def test_trainer_rejects_invalid_vllm_gpu_memory_utilization(gpu_memory_utilizat
             data_path="pvc://test-pvc/data",
             output_dir="pvc://test-pvc/output",
             vllm_gpu_memory_utilization=gpu_memory_utilization,
+        )
+
+
+@pytest.mark.parametrize("max_model_len", [0, -1, 1.5, "12288", True])
+def test_trainer_rejects_invalid_vllm_max_model_len(max_model_len):
+    """Test root-level vLLM maximum model length validation."""
+    with pytest.raises(ValueError, match="vllm_max_model_len"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            training_resources={"nvidia.com/gpu": 1},
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/data",
+            output_dir="pvc://test-pvc/output",
+            vllm_max_model_len=max_model_len,
         )
 
 
@@ -223,6 +309,7 @@ def test_speculator_trainer_initialization():
     assert trainer.training_resources == {"nvidia.com/gpu": 1}
     assert trainer.vllm_resources is None
     assert trainer.vllm_gpu_memory_utilization == 0.9
+    assert trainer.vllm_max_model_len is None
     assert trainer.vllm_endpoint is None
     assert trainer.vllm_readiness_timeout_minutes == 60
     assert trainer.config.target_layer_ids == [2, 16, 29, 31]
@@ -252,7 +339,7 @@ def test_speculator_trainer_with_custom_config():
         epochs=5,
         lr=5e-5,
         total_seq_len=4096,
-        packages_to_install=["speculators"],
+        packages_to_install=["speculators==0.9.0"],
         pip_index_urls=["https://custom.pypi.org/simple"],
         env={"WANDB_DISABLED": "true"},
         enable_progression_tracking=True,
@@ -274,7 +361,7 @@ def test_speculator_trainer_with_custom_config():
     assert trainer.lr == 5e-5
     assert trainer.total_seq_len == 4096
     assert trainer.training_resources == {"nvidia.com/gpu": 2}
-    assert trainer.packages_to_install == ["speculators"]
+    assert trainer.packages_to_install == ["speculators==0.9.0"]
     assert trainer.pip_index_urls == ["https://custom.pypi.org/simple"]
     assert trainer.env == {"WANDB_DISABLED": "true"}
     assert trainer.metrics_port == 28090
@@ -699,7 +786,7 @@ def test_training_script_distributed_batch_sampler():
 
     assert "_speculator_train_only" in script
     assert "MultipackDistributedBatchSamplerV2" in script
-    assert "init_process_group" in script
+    assert "maybe_setup_distributed()" in script
 
     print("test execution complete")
 
@@ -1310,6 +1397,77 @@ def test_data_only_requires_dataset_name():
     print("test execution complete")
 
 
+def test_regeneration_supported_builtin_dataset_list():
+    """Track the upstream response-regeneration presets supported by the SDK."""
+    assert _REGEN_SUPPORTED_DATASETS == (
+        "sharegpt",
+        "ultrachat",
+        "gsm8k",
+        "magpie",
+        "nemotron",
+        "open-perfectblend",
+        "hermes-fc",
+    )
+
+
+@pytest.mark.parametrize("dataset_name", _REGEN_SUPPORTED_DATASETS)
+def test_builtin_dataset_requires_regeneration_when_disabled(dataset_name):
+    with pytest.raises(ValueError, match="requires regenerate_responses=True"):
+        _SpeculativeDecodingTrainer(
+            verifier_model="pvc://test-pvc/model",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name=dataset_name,
+            regenerate_responses=False,
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": 1},
+            config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        )
+
+
+@pytest.mark.parametrize("dataset_name", _REGEN_SUPPORTED_DATASETS)
+def test_builtin_dataset_is_valid_with_regeneration(dataset_name):
+    trainer = _SpeculativeDecodingTrainer(
+        verifier_model="pvc://test-pvc/model",
+        mode=SpeculatorMode.DATA_ONLY,
+        dataset_name=dataset_name,
+        regenerate_responses=True,
+        output_dir="pvc://test-pvc/output",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    assert trainer.dataset_name == dataset_name
+    assert trainer.regenerate_responses is True
+
+
+def test_pvc_dataset_is_valid_without_regeneration():
+    trainer = _SpeculativeDecodingTrainer(
+        verifier_model="pvc://test-pvc/model",
+        mode=SpeculatorMode.DATA_ONLY,
+        dataset_name="pvc://test-pvc/data.jsonl",
+        regenerate_responses=False,
+        output_dir="pvc://test-pvc/output",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    assert trainer.dataset_name == "pvc://test-pvc/data.jsonl"
+    assert trainer.regenerate_responses is False
+
+
+def test_pvc_dataset_is_not_a_regeneration_preset():
+    with pytest.raises(ValueError, match="requires dataset_name to be a built-in preset"):
+        _SpeculativeDecodingTrainer(
+            verifier_model="pvc://test-pvc/model",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name="pvc://test-pvc/data.jsonl",
+            regenerate_responses=True,
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": 1},
+            config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        )
+
+
 def test_data_only_requires_output_dir():
     """Test that DATA_ONLY mode requires output_dir."""
     print("Executing test: DATA_ONLY mode requires output_dir")
@@ -1398,12 +1556,8 @@ def test_data_only_script_passes_world_size_and_rank():
     print("test execution complete")
 
 
-def test_data_only_script_embeds_datagen_script():
-    """Test that DATA_ONLY generated script embeds data_generation_offline.py as base64."""
-    print("Executing test: DATA_ONLY script embeds datagen script")
-
-    import base64
-
+def test_data_only_script_uses_speculators_cli():
+    """Test that DATA_ONLY invokes the packaged offline-generation command."""
     trainer = SpeculativeDecodingTrainer(
         verifier_model="meta-llama/Llama-3.1-8B-Instruct",
         mode=SpeculatorMode.DATA_ONLY,
@@ -1417,17 +1571,39 @@ def test_data_only_script_embeds_datagen_script():
     script = _render_speculator_training_script(trainer)
     compile(script, "<test>", "exec")
 
-    assert "_DATAGEN_SCRIPT_B64" in script
-    assert "base64.b64decode(_DATAGEN_SCRIPT_B64)" in script
-    assert "/tmp/data_generation_offline.py" in script
+    assert '"-m"' in script
+    assert '"speculators"' in script
+    assert '"generate-offline-data"' in script
+    assert '"--preprocessed-data"' in script
+    assert '"--output"' in script
+    assert "preprocessing_kwargs={}" in script
+    assert "_DATAGEN_SCRIPT_B64" not in script
+    assert "/tmp/data_generation_offline.py" not in script
 
-    b64_line = [line for line in script.split("\n") if line.startswith("_DATAGEN_SCRIPT_B64")][0]
-    b64_value = b64_line.split('"')[1]
-    decoded = base64.b64decode(b64_value).decode("utf-8")
-    assert "generate_hidden_states_async" in decoded
-    assert "def main():" in decoded
 
-    print("test execution complete")
+def test_data_only_regeneration_uses_speculators_cli():
+    """Test that response regeneration invokes the packaged Speculators command."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.DATA_ONLY,
+        dataset_name="ultrachat",
+        regenerate_responses=True,
+        output_dir="pvc://test-pvc/output",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+    script = _render_speculator_training_script(trainer)
+
+    assert '"-m"' in script
+    assert '"speculators"' in script
+    assert '"regenerate-responses"' in script
+    assert '"--endpoint"' in script
+    assert '"--dataset"' in script
+    assert '"--outfile"' in script
+    assert '"--limit"' in script
+    assert "_REGEN_SCRIPT_B64" not in script
+    assert "/tmp/response_regeneration.py" not in script
+    assert "Built-in response-regeneration datasets:" in script
 
 
 def test_data_progression_returns_callable():
@@ -1705,8 +1881,9 @@ def test_apply_speculator_sidecar_overrides():
         training_resources={"nvidia.com/gpu": 1},
         dataset_name="ultrachat",
         output_dir="pvc://shared/speculator/run1",
-        vllm_resources={"nvidia.com/gpu": 1},
+        vllm_resources={"nvidia.com/gpu": 2},
         vllm_gpu_memory_utilization=0.85,
+        vllm_max_model_len=12288,
         config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 35]),
     )
 
@@ -1731,7 +1908,8 @@ def test_apply_speculator_sidecar_overrides():
         "/mnt/kubeflow-checkpoints/speculator/run1/hidden_states"
     )
     assert env_dict["SPECULATOR_GPU_MEM_UTIL"] == "0.85"
-    assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "1"
+    assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "2"
+    assert env_dict["SPECULATOR_MAX_MODEL_LEN"] == "12288"
     assert env_dict["SPECULATOR_TARGET_LAYER_IDS"] == "2,18,33,35"
     assert "command" not in sidecar
     assert "args" not in sidecar
@@ -1740,7 +1918,8 @@ def test_apply_speculator_sidecar_overrides():
     assert sidecar["volumeMounts"][0]["name"] == "checkpoint-storage"
     assert sidecar["volumeMounts"][0]["mountPath"] == "/mnt/kubeflow-checkpoints"
 
-    assert sidecar["resources"]["limits"]["nvidia.com/gpu"] == "1"
+    assert sidecar["resources"]["limits"]["nvidia.com/gpu"] == "2"
+    assert sidecar["resources"]["requests"]["nvidia.com/gpu"] == "2"
 
     print("test execution complete")
 
@@ -2129,7 +2308,10 @@ def test_train_only_script_contains_vocab_mapping_logic():
         hidden_states_path="pvc://test-pvc/hidden_states",
         data_path="pvc://test-pvc/arrow_dataset",
         output_dir="pvc://test-pvc/output",
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 16, 29, 31],
+            training_kwargs=SpeculatorsKwargs(gradient_checkpointing=True),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -2138,8 +2320,13 @@ def test_train_only_script_contains_vocab_mapping_logic():
     assert "build_vocab_mappings_from_distribution" in script
     assert "d2t_path = Path(data_path)" in script
     assert "t2d_path = Path(data_path)" in script
+    assert "if token_freq_path.exists():" in script
+    assert "Using full verifier vocabulary" in script
+    assert "resolved_draft_vocab = target_vocab_size" in script
     assert '"d2t": d2t' in script
     assert '"t2d": t2d' in script
+    assert "training_kwargs={'gradient_checkpointing': True}" in script
+    assert "trainer_config_kwargs.update(training_kwargs or {})" in script
 
     print("test execution complete")
 
@@ -2159,7 +2346,7 @@ def test_online_mode_valid():
         dataset_name="ultrachat",
         output_dir="pvc://test-pvc/output",
         training_resources={"nvidia.com/gpu": 2},
-        vllm_resources={"nvidia.com/gpu": 1},
+        vllm_resources={"nvidia.com/gpu": 2},
         config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
     )
 
@@ -2320,7 +2507,8 @@ def test_online_script_uses_on_missing_generate():
 
     assert 'on_missing="generate"' in val_dataset_block
     assert "DistributedSampler" in script
-    assert "split_ratio=-0.1" in val_dataset_block
+    assert "train_ratio=0.9" in val_dataset_block
+    assert 'split="val"' in val_dataset_block
     assert "val_sampler = DistributedSampler(" in val_sampler_block
     assert "shuffle=False" in val_sampler_block
     assert "val_loader = DataLoader(" in script
@@ -2331,8 +2519,7 @@ def test_online_script_uses_on_missing_generate():
 
 
 def test_online_script_no_datagen_embedded():
-    """Test that ONLINE script does not embed data_generation_offline.py."""
-    print("Executing test: ONLINE script has no embedded datagen")
+    """Test that ONLINE uses packaged regeneration without embedded scripts."""
 
     trainer = SpeculativeDecodingTrainer(
         verifier_model="Qwen/Qwen3-8B",
@@ -2347,7 +2534,9 @@ def test_online_script_no_datagen_embedded():
     script = _render_speculator_training_script(trainer)
 
     assert "_DATAGEN_SCRIPT_B64" not in script
-    assert "_REGEN_SCRIPT_B64" in script
+    assert "_REGEN_SCRIPT_B64" not in script
+    assert '"generate-offline-data"' not in script
+    assert '"regenerate-responses"' in script
 
     print("test execution complete")
 
@@ -2385,7 +2574,14 @@ def test_online_script_contains_preprocessing():
         output_dir="pvc://test-pvc/output",
         training_resources={"nvidia.com/gpu": 2},
         vllm_resources={"nvidia.com/gpu": 1},
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 16, 29, 31],
+            preprocessing_kwargs=SpeculatorsKwargs(
+                skip_token_freq=False,
+                minimum_valid_tokens=12,
+            ),
+            training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -2393,6 +2589,20 @@ def test_online_script_contains_preprocessing():
     assert "load_and_preprocess_dataset" in script
     assert "token_freq" in script
     assert "save_to_disk" in script
+    assert "preprocessing_kwargs={'skip_token_freq': False, 'minimum_valid_tokens': 12}" in script
+    assert "training_kwargs={'optimizer': 'muon'}" in script
+    assert "preprocess_kwargs = dict(preprocessing_kwargs or {})" in script
+    assert "preprocess_kwargs.update(" in script
+    assert 'preprocess_kwargs["token_freq_path"]' in script
+    assert "trainer_config_kwargs.update(training_kwargs or {})" in script
+    preprocess_start = script.index("def _preprocess_dataset(")
+    preprocess_end = script.index("\ndef _setup_eagle3_model(", preprocess_start)
+    preprocess_code = script[preprocess_start:preprocess_end]
+    assert 'preprocess_kwargs.get("skip_token_freq", True)' in preprocess_code
+    assert (
+        'preprocess_kwargs["token_freq_path"] = os.path.join(data_dir, "token_freq.pt")'
+        in preprocess_code
+    )
 
     print("test execution complete")
 
@@ -2493,7 +2703,7 @@ def test_online_sidecar_overrides():
         dataset_name="ultrachat",
         output_dir="pvc://test-pvc/output",
         training_resources={"nvidia.com/gpu": 2},
-        vllm_resources={"nvidia.com/gpu": 1},
+        vllm_resources={"nvidia.com/gpu": 2},
         config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
     )
 
@@ -2507,6 +2717,7 @@ def test_online_sidecar_overrides():
 
     assert env_dict["SPECULATOR_VERIFIER_MODEL"] == "Qwen/Qwen3-8B"
     assert env_dict["SPECULATOR_TARGET_LAYER_IDS"] == "2,16,29,31"
+    assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "2"
     assert "SPECULATOR_HS_PATH" in env_dict
 
     print("test execution complete")
@@ -2585,13 +2796,21 @@ def test_offline_script_with_hidden_states_path():
         vllm_endpoint="http://vllm-svc:8000/v1",
         hidden_states_path="pvc://shared/offline_output/hidden_states",
         training_resources={"nvidia.com/gpu": 2},
-        config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 35]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 18, 33, 35],
+            preprocessing_kwargs=SpeculatorsKwargs(skip_token_freq=False),
+            training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
 
-    assert "hidden_states_path='/mnt/kubeflow-checkpoints/offline_output/hidden_states'" in script
-
+    assert (
+        script.count("hidden_states_path='/mnt/kubeflow-checkpoints/offline_output/hidden_states'")
+        == 2
+    )
+    assert "preprocessing_kwargs={'skip_token_freq': False}" in script
+    assert "training_kwargs={'optimizer': 'muon'}" in script
     print("test execution complete")
 
 
@@ -2631,7 +2850,9 @@ def test_offline_script_skips_model_arg_with_hidden_states_path():
     script = _render_speculator_training_script(trainer)
 
     assert "if not hidden_states_path:" in script
-    assert '"--hidden-states-dir"' in script
+    assert "hidden_states_dir = hidden_states_path or os.path.join" in script
+    assert '"--output"' in script
+    assert '"--hidden-states-dir"' not in script
 
     print("test execution complete")
 
@@ -2815,3 +3036,94 @@ def test_data_only_with_vllm_endpoint_script_has_hidden_states_path():
     assert "hidden_states_path='/mnt/kubeflow-checkpoints/output/hidden_states'" in script
 
     print("test execution complete")
+
+
+def test_dflash_remains_unsupported():
+    """Keep this compatibility branch limited to Eagle3 support."""
+    with pytest.raises(NotImplementedError, match="Currently only 'eagle3' is supported"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            speculator_type=SpeculatorType.DFLASH,
+            training_resources={"nvidia.com/gpu": 1},
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/arrow_dataset",
+            output_dir="pvc://test-pvc/output",
+        )
+
+
+def test_train_only_script_uses_speculators_data_and_distributed_apis():
+    """TRAIN_ONLY renders the Speculators data and distributed APIs."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "from hs_connectors import FileTransfer" in script
+    assert "from speculators.train.data import ArrowDataset, CollateFn" in script
+    assert "noise_transforms" not in script
+    assert "AddUniformNoise" not in script
+    assert "FileTransfer(Path(hidden_states_path))" in script
+    assert "train_ratio=0.9" in script
+    assert 'split="train"' in script
+    assert 'split="val"' in script
+    assert "num_target_layers=len(target_layer_ids) - 1" in script
+    assert "preprocess=shift_batch" in script
+    assert "maybe_setup_distributed()" in script
+    assert "create_collate_fn" not in script
+    assert "type(model).get_trainer_kwargs(" in script
+    assert 'loss_fn="kl_div"' in script
+    assert 'loss_implementation="fused"' in script
+    assert '"train_call_kwargs": train_call_kwargs' in script
+    assert '"val_call_kwargs": val_call_kwargs' in script
+    assert "training_kwargs={}" in script
+    assert (
+        "correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size" in script
+    )
+
+    trainer_config_start = script.index("trainer_config_kwargs = {")
+    trainer_config_end = script.index(
+        "config = TrainerConfig(**trainer_config_kwargs)", trainer_config_start
+    )
+    trainer_config_block = script[trainer_config_start:trainer_config_end]
+    assert "is_distributed=" not in trainer_config_block
+    assert "local_rank=" not in trainer_config_block
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [SpeculatorMode.DATA_ONLY, SpeculatorMode.ONLINE],
+    ids=lambda mode: mode.value,
+)
+def test_data_preprocessing_receives_vllm_render_endpoint(mode):
+    """DATA_ONLY and ONLINE pass the vLLM base URL to Speculators preprocessing."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=mode,
+        dataset_name="ultrachat",
+        output_dir="pvc://test-pvc/output",
+        training_resources={"nvidia.com/gpu": 2} if mode == SpeculatorMode.ONLINE else None,
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "render_endpoint: str | None = None" in script
+    assert 'preprocess_kwargs["render_endpoint"] = render_endpoint' in script
+    assert "render_endpoint=vllm_base" in script
+    if mode == SpeculatorMode.ONLINE:
+        assert "preprocess=shift_batch" in script
+        assert "type(model).get_trainer_kwargs(" in script
+    else:
+        assert "preprocess=shift_batch" not in script
+        assert "type(model).get_trainer_kwargs(" not in script
