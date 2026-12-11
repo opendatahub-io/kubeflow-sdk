@@ -17,10 +17,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from kubeflow.common.constants import UNKNOWN
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.backends.container import utils as container_utils
 from kubeflow.trainer.backends.container.types import ContainerBackendConfig
 from kubeflow.trainer.constants import constants
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.types import types
 
 

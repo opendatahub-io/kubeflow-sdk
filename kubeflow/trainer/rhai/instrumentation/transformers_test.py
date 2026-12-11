@@ -16,11 +16,11 @@
 
 import pytest
 
+from kubeflow.test.common import SUCCESS, TestCase
 from kubeflow.trainer.rhai.transformers import (
     get_jit_checkpoint_injection_code,
     get_transformers_instrumentation_wrapper,
 )
-from kubeflow.trainer.test.common import SUCCESS, TestCase
 
 
 class TestGetTransformersInstrumentationWrapper:

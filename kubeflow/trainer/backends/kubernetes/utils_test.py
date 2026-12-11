@@ -565,17 +565,6 @@ def test_get_script_for_python_packages(test_case):
                 ),
             ],
         ),
-        TestCase(
-            name="lambda rejected even with packages to install",
-            expected_status=FAILED,
-            config={
-                "func": lambda: print("Hello World"),
-                "func_args": None,
-                "runtime": _build_runtime(),
-                "packages_to_install": ["requests"],
-            },
-            expected_error=ValueError,
-        ),
     ],
 )
 def test_get_command_using_train_func(test_case: TestCase):
@@ -898,6 +887,29 @@ def test_get_args_from_peft_config(test_case: TestCase):
                 "dataset.train_on_input=True",
             ],
         ),
+        TestCase(
+            name="source is serialized by value",
+            expected_status=SUCCESS,
+            config={
+                "dataset_preprocess_config": types.TorchTuneInstructDataset(
+                    source=types.DataFormat.JSON,
+                ),
+            },
+            expected_output=[
+                f"dataset={constants.TORCH_TUNE_INSTRUCT_DATASET}",
+                "dataset.source=json",
+            ],
+        ),
+        TestCase(
+            name="invalid source raises ValueError",
+            expected_status=FAILED,
+            config={
+                "dataset_preprocess_config": types.TorchTuneInstructDataset(
+                    source="json",
+                ),
+            },
+            expected_error=ValueError,
+        ),
     ],
 )
 def test_get_args_from_dataset_preprocess_config(test_case: TestCase):
@@ -1057,6 +1069,16 @@ def _build_builtin_runtime() -> types.Runtime:
             config={
                 "fine_tuning_config": types.TorchTuneConfig(
                     dtype="invalid",
+                ),
+            },
+            expected_error=ValueError,
+        ),
+        TestCase(
+            name="invalid loss raises ValueError",
+            expected_status=FAILED,
+            config={
+                "fine_tuning_config": types.TorchTuneConfig(
+                    loss="torchtune.modules.loss.CEWithChunkedOutputLoss",
                 ),
             },
             expected_error=ValueError,

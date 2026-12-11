@@ -21,6 +21,7 @@ from kubeflow_trainer_api import models
 from kubernetes.client.rest import ApiException
 import pytest
 
+from kubeflow.test.common import SUCCESS, TestCase
 from kubeflow.trainer.rhai.constants import (
     CHECKPOINT_MOUNT_PATH,
     CHECKPOINT_VOLUME_NAME,
@@ -38,7 +39,6 @@ from kubeflow.trainer.rhai.utils import (
     parse_output_dir_uri,
     setup_rhai_trainer_storage,
 )
-from kubeflow.trainer.test.common import SUCCESS, TestCase
 
 
 def test_is_primary_pod_with_job_completion_index_0():

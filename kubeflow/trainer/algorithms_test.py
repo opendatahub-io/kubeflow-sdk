@@ -18,6 +18,7 @@ import ast
 
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.algorithms import (
     ALGORITHMS,
     AlgorithmSpec,
@@ -25,7 +26,6 @@ from kubeflow.trainer.algorithms import (
     get_algorithm_spec,
 )
 from kubeflow.trainer.constants import constants
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 
 
 def test_algorithm_spec_is_frozen():

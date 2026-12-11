@@ -17,11 +17,11 @@
 from pydantic import ValidationError
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.backends.container.types import (
     ContainerBackendConfig,
     TrainingRuntimeSource,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 
 
 @pytest.mark.parametrize(

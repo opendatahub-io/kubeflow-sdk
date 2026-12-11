@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
+from kubeflow.test.common import SUCCESS, TestCase
 from kubeflow.trainer.algorithms import get_algorithm_pod_metadata
 from kubeflow.trainer.constants import constants
 from kubeflow.trainer.rhai.traininghub import (
@@ -28,7 +29,6 @@ from kubeflow.trainer.rhai.traininghub import (
     _render_user_func_code,
     get_training_hub_instrumentation_wrapper,
 )
-from kubeflow.trainer.test.common import SUCCESS, TestCase
 
 
 def test_traininghub_trainer_initialization():

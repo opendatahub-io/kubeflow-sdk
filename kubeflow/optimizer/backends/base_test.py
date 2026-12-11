@@ -27,7 +27,7 @@ from kubeflow.optimizer.types.optimization_types import (
     Result,
     TrialConfig,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.types.types import CustomTrainer, Event, TrainJobTemplate
 
 

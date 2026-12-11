@@ -23,7 +23,7 @@ from kubeflow.optimizer.types.search_types import (
     Distribution,
     Search,
 )
-from kubeflow.trainer.test.common import SUCCESS, TestCase
+from kubeflow.test.common import SUCCESS, TestCase
 
 
 @pytest.mark.parametrize(

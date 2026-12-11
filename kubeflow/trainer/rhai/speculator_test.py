@@ -19,6 +19,7 @@ import json
 from kubeflow_trainer_api import models
 import pytest
 
+from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.constants import constants
 from kubeflow.trainer.rhai.instrumentation.speculator_progression import (
     _create_speculator_progression_instrumentation,
@@ -36,7 +37,6 @@ from kubeflow.trainer.rhai.speculator import (
     apply_speculator_sidecar_overrides,
     get_trainer_cr_from_speculator_trainer,
 )
-from kubeflow.trainer.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.types import types
 
 
