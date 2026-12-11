@@ -204,6 +204,18 @@ def test_non_json_speculative_value_raises_native_serialization_error():
         apply_speculator_sidecar_overrides(trainer, [])
 
 
+@pytest.mark.parametrize("gpu_count", [0, -1, 1.5, True, "invalid"])
+def test_trainer_rejects_invalid_vllm_gpu_count(gpu_count):
+    with pytest.raises(ValueError, match=r"vllm_resources\['nvidia.com/gpu'\]"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.DATA_ONLY,
+            dataset_name="ultrachat",
+            output_dir="pvc://test-pvc/output",
+            vllm_resources={"nvidia.com/gpu": gpu_count},
+        )
+
+
 def test_speculator_trainer_keeps_vllm_settings_at_root():
     """Test legacy vLLM settings stay at the trainer root."""
     trainer = SpeculativeDecodingTrainer(
@@ -1869,7 +1881,7 @@ def test_apply_speculator_sidecar_overrides():
         training_resources={"nvidia.com/gpu": 1},
         dataset_name="ultrachat",
         output_dir="pvc://shared/speculator/run1",
-        vllm_resources={"nvidia.com/gpu": 1},
+        vllm_resources={"nvidia.com/gpu": 2},
         vllm_gpu_memory_utilization=0.85,
         vllm_max_model_len=12288,
         config=SpeculatorConfig(target_layer_ids=[2, 18, 33, 35]),
@@ -1896,7 +1908,7 @@ def test_apply_speculator_sidecar_overrides():
         "/mnt/kubeflow-checkpoints/speculator/run1/hidden_states"
     )
     assert env_dict["SPECULATOR_GPU_MEM_UTIL"] == "0.85"
-    assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "1"
+    assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "2"
     assert env_dict["SPECULATOR_MAX_MODEL_LEN"] == "12288"
     assert env_dict["SPECULATOR_TARGET_LAYER_IDS"] == "2,18,33,35"
     assert "command" not in sidecar
@@ -1906,7 +1918,8 @@ def test_apply_speculator_sidecar_overrides():
     assert sidecar["volumeMounts"][0]["name"] == "checkpoint-storage"
     assert sidecar["volumeMounts"][0]["mountPath"] == "/mnt/kubeflow-checkpoints"
 
-    assert sidecar["resources"]["limits"]["nvidia.com/gpu"] == "1"
+    assert sidecar["resources"]["limits"]["nvidia.com/gpu"] == "2"
+    assert sidecar["resources"]["requests"]["nvidia.com/gpu"] == "2"
 
     print("test execution complete")
 
@@ -2333,7 +2346,7 @@ def test_online_mode_valid():
         dataset_name="ultrachat",
         output_dir="pvc://test-pvc/output",
         training_resources={"nvidia.com/gpu": 2},
-        vllm_resources={"nvidia.com/gpu": 1},
+        vllm_resources={"nvidia.com/gpu": 2},
         config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
     )
 
@@ -2690,7 +2703,7 @@ def test_online_sidecar_overrides():
         dataset_name="ultrachat",
         output_dir="pvc://test-pvc/output",
         training_resources={"nvidia.com/gpu": 2},
-        vllm_resources={"nvidia.com/gpu": 1},
+        vllm_resources={"nvidia.com/gpu": 2},
         config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
     )
 
@@ -2704,6 +2717,7 @@ def test_online_sidecar_overrides():
 
     assert env_dict["SPECULATOR_VERIFIER_MODEL"] == "Qwen/Qwen3-8B"
     assert env_dict["SPECULATOR_TARGET_LAYER_IDS"] == "2,16,29,31"
+    assert env_dict["SPECULATOR_VLLM_GPU_COUNT"] == "2"
     assert "SPECULATOR_HS_PATH" in env_dict
 
     print("test execution complete")

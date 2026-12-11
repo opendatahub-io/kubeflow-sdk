@@ -295,9 +295,9 @@ class SpeculativeDecodingTrainer:
             ``resources_per_node`` in the CRD. Example:
             ``{"nvidia.com/gpu": 2, "memory": "64Gi", "cpu": "4"}``.
         vllm_resources: Resources for the managed vLLM sidecar container. Required in
-            DATA_ONLY and ONLINE modes unless DATA_ONLY uses an external endpoint.
-            Example:
-            ``{"nvidia.com/gpu": 1, "memory": "96Gi", "cpu": "4"}``.
+            DATA_ONLY and ONLINE modes unless DATA_ONLY uses an external endpoint. The GPU
+            count is passed to the sidecar runtime for tensor-parallel configuration.
+            Example: ``{"nvidia.com/gpu": 2, "memory": "96Gi", "cpu": "4"}``.
         vllm_gpu_memory_utilization: Fraction of GPU memory for vLLM (default: 0.9).
         vllm_max_model_len: Maximum context length for the managed vLLM sidecar. When
             ``None`` (default), vLLM uses its default maximum model length.
@@ -603,15 +603,17 @@ class SpeculativeDecodingTrainer:
                 "Example: {'nvidia.com/gpu': 1, 'memory': '96Gi', 'cpu': '4'}"
             )
         if self.vllm_resources is not None:
+            raw_vllm_gpus = self.vllm_resources.get("nvidia.com/gpu", 1)
+            if isinstance(raw_vllm_gpus, bool):
+                raise ValueError("vllm_resources['nvidia.com/gpu'] must be a positive integer.")
             try:
-                vllm_gpus = int(self.vllm_resources.get("nvidia.com/gpu", 1))
+                vllm_gpus = int(raw_vllm_gpus)
             except (TypeError, ValueError) as error:
-                raise ValueError("vllm_resources['nvidia.com/gpu'] must be an integer.") from error
-            if vllm_gpus != 1:
                 raise ValueError(
-                    f"vLLM sidecar currently supports only 1 GPU, got {vllm_gpus}. "
-                    "Multi-GPU vLLM sidecar is not yet supported."
-                )
+                    "vllm_resources['nvidia.com/gpu'] must be a positive integer."
+                ) from error
+            if vllm_gpus < 1 or str(vllm_gpus) != str(raw_vllm_gpus).strip():
+                raise ValueError("vllm_resources['nvidia.com/gpu'] must be a positive integer.")
 
         if (
             isinstance(self.vllm_gpu_memory_utilization, bool)
