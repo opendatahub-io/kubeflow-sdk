@@ -86,14 +86,18 @@ Source = "https://github.com/kubeflow/sdk"
 path = "kubeflow/__init__.py"
 
 [tool.uv]
+override-dependencies = [
+    # filelock==4.2.12 - Added 2026-12-12 for security fix - https://github.com/tox-dev/filelock/security/advisories/GHSA-386w-3w6q-9c53
+    "filelock==4.2.12",
+    "kubeflow-katib-api @ git+https://github.com/kubeflow/katib.git@master#subdirectory=api/python_api",
+    "kubeflow-spark-api @ git+https://github.com/kubeflow/spark-operator.git@master#subdirectory=api/python_api",
+    "kubeflow-trainer-api @ git+https://github.com/opendatahub-io/trainer.git@1b7f30efe9c556b623ffa346ce8a78152a1e1371#subdirectory=api/python_api",
+]
+
 package = true
 # Development uses the matching ODH Trainer snapshot (the trainer RHOAI ships).
 # Other API overrides track upstream. These overrides are not part of the published wheel metadata.
-override-dependencies = [
-  "kubeflow-trainer-api @ git+https://github.com/opendatahub-io/trainer.git@1b7f30efe9c556b623ffa346ce8a78152a1e1371#subdirectory=api/python_api",
-  "kubeflow-katib-api @ git+https://github.com/kubeflow/katib.git@master#subdirectory=api/python_api",
-  "kubeflow-spark-api @ git+https://github.com/kubeflow/spark-operator.git@master#subdirectory=api/python_api",
-]
+
 
 [build-system]
 requires = ["hatchling"]
