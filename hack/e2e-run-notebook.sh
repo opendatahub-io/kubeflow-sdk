@@ -22,6 +22,7 @@ set -o pipefail
 set -x
 
 if [ -z "${NOTEBOOK_INPUT:-}" ]; then
+<<<<<<< HEAD
     echo "NOTEBOOK_INPUT env variable must be set to run this script."
     exit 1
 fi
@@ -34,6 +35,20 @@ fi
 if [ -z "${PAPERMILL_TIMEOUT:-}" ]; then
     echo "PAPERMILL_TIMEOUT env variable must be set to run this script."
     exit 1
+=======
+  echo "NOTEBOOK_INPUT env variable must be set to run this script."
+  exit 1
+fi
+
+if [ -z "${NOTEBOOK_OUTPUT:-}" ]; then
+  echo "NOTEBOOK_OUTPUT env variable must be set to run this script."
+  exit 1
+fi
+
+if [ -z "${PAPERMILL_TIMEOUT:-}" ]; then
+  echo "PAPERMILL_TIMEOUT env variable must be set to run this script."
+  exit 1
+>>>>>>> upstream/main
 fi
 
 # PAPERMILL_PARAMS should contain full papermill parameter flags.
@@ -41,6 +56,7 @@ fi
 PAPERMILL_PARAMS="${PAPERMILL_PARAMS:-}"
 
 print_results() {
+<<<<<<< HEAD
     # Only run kubectl commands if we're testing Kubernetes notebooks
     if command -v kubectl &> /dev/null && kubectl cluster-info &> /dev/null; then
         local namespace="${SPARK_TEST_NAMESPACE:-spark-test}"
@@ -61,3 +77,27 @@ print_results() {
 
 (papermill "${NOTEBOOK_INPUT}" "${NOTEBOOK_OUTPUT}" ${PAPERMILL_PARAMS} --execution-timeout "${PAPERMILL_TIMEOUT}" && print_results) ||
     (print_results && exit 1)
+=======
+  # Only run kubectl commands if we're testing Kubernetes notebooks
+  if command -v kubectl &> /dev/null && kubectl cluster-info &> /dev/null; then
+    local namespace="${SPARK_TEST_NAMESPACE:-spark-test}"
+    echo "=== Spark Pods in ${namespace} ==="
+    kubectl get pods -n "${namespace}" || true
+    echo "=== SparkConnect Resources in ${namespace} ==="
+    kubectl get sparkconnects -n "${namespace}" 2> /dev/null || true
+    echo "=== SparkApplication Resources in ${namespace} ==="
+    kubectl get sparkapplications -n "${namespace}" 2> /dev/null || true
+    echo "=== Spark Connect Server Logs in ${namespace} ==="
+    kubectl logs -n "${namespace}" -l spark-role=connect-server --tail=100 || true
+    echo "=== Spark Driver Logs in ${namespace} ==="
+    kubectl logs -n "${namespace}" -l spark-role=driver --tail=100 || true
+  else
+    echo "Skipping kubectl commands (not a Kubernetes test)"
+  fi
+}
+
+# PAPERMILL_PARAMS holds multiple flags and must word-split.
+# shellcheck disable=SC2086
+(papermill "${NOTEBOOK_INPUT}" "${NOTEBOOK_OUTPUT}" ${PAPERMILL_PARAMS} --execution-timeout "${PAPERMILL_TIMEOUT}" && print_results) ||
+  (print_results && exit 1)
+>>>>>>> upstream/main
