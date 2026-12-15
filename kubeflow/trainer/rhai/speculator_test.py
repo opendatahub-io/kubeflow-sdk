@@ -839,7 +839,9 @@ def test_update_draft_config_for_inference(tmp_path):
         json.dumps({"eagle_aux_hidden_state_layer_ids": [2, 16, 29], "other": True})
     )
 
-    _update_draft_config_for_inference(str(tmp_path), target_hidden_size=1024)
+    _update_draft_config_for_inference(
+        str(tmp_path), target_hidden_size=1024, speculator_type="eagle3"
+    )
 
     draft_config = json.loads(draft_config_path.read_text())
     assert draft_config["eagle_aux_hidden_state_layer_ids"] == [2, 16, 29]
@@ -1217,8 +1219,8 @@ def test_speculator_enum_values():
     assert SpeculatorMode.ONLINE.value == "online"
     assert SpeculatorType.EAGLE3.value == "eagle3"
     assert SpeculatorType.DFLASH.value == "dflash"
-    assert SpeculatorType.MTP.value == "mtp"
-    assert SpeculatorType.PEAGLE.value == "peagle"
+    assert SpeculatorType.DFLASH2.value == "dflash2"
+    assert SpeculatorType.DSPARK.value == "dspark"
 
     print("test execution complete")
 
@@ -2390,7 +2392,7 @@ def test_train_only_script_contains_vocab_mapping_logic():
     assert '"d2t": d2t' in script
     assert '"t2d": t2d' in script
     assert "training_kwargs={'gradient_checkpointing': True}" in script
-    assert "trainer_config_kwargs.update(training_kwargs or {})" in script
+    assert "trainer_config_kwargs.update(trainer_overrides)" in script
 
     print("test execution complete")
 
@@ -2658,9 +2660,9 @@ def test_online_script_contains_preprocessing():
     assert "preprocess_kwargs = dict(preprocessing_kwargs or {})" in script
     assert "preprocess_kwargs.update(" in script
     assert 'preprocess_kwargs["token_freq_path"]' in script
-    assert "trainer_config_kwargs.update(training_kwargs or {})" in script
+    assert "trainer_config_kwargs.update(trainer_overrides)" in script
     preprocess_start = script.index("def _preprocess_dataset(")
-    preprocess_end = script.index("\ndef _setup_eagle3_model(", preprocess_start)
+    preprocess_end = script.index("\ndef _setup_draft_model(", preprocess_start)
     preprocess_code = script[preprocess_start:preprocess_end]
     assert 'preprocess_kwargs.get("skip_token_freq", True)' in preprocess_code
     assert (
@@ -3102,18 +3104,151 @@ def test_data_only_with_vllm_endpoint_script_has_hidden_states_path():
     print("test execution complete")
 
 
-def test_dflash_remains_unsupported():
-    """Keep this compatibility branch limited to Eagle3 support."""
-    with pytest.raises(NotImplementedError, match="Currently only 'eagle3' is supported"):
+@pytest.mark.parametrize(
+    "speculator_type",
+    [SpeculatorType.DFLASH, SpeculatorType.DFLASH2, SpeculatorType.DSPARK],
+    ids=lambda t: t.value,
+)
+def test_dflash_family_types_supported(speculator_type):
+    """DFlash, DFlash2, and DSpark are supported speculator_type choices."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        speculator_type=speculator_type,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    assert trainer.speculator_type == speculator_type
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert f"speculator_type={speculator_type.value!r}" in script
+    assert "def _setup_draft_model(" in script
+    assert '"eagle3": ("speculators.models.eagle3.core", "Eagle3DraftModel")' in script
+    assert '"dflash": ("speculators.models.dflash.core", "DFlashDraftModel")' in script
+    assert '"dflash2": ("speculators.models.dflash2.core", "DFlash2DraftModel")' in script
+    assert '"dspark": ("speculators.models.dspark.core", "DSparkDraftModel")' in script
+
+
+@pytest.mark.parametrize(
+    "speculator_type",
+    [SpeculatorType.DFLASH, SpeculatorType.DFLASH2, SpeculatorType.DSPARK],
+    ids=lambda t: t.value,
+)
+def test_dflash_family_resolves_mask_token_id(speculator_type):
+    """DFlash-family forward() requires mask_token_id; the SDK must resolve it
+    the same way the upstream CLI does, since the model raises if it is unset.
+    """
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        speculator_type=speculator_type,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "from speculators.train.utils import resolve_mask_token_id" in script
+    assert 'from_training_kwargs["mask_token_id"] = resolve_mask_token_id(' in script
+
+
+def test_eagle3_skips_mask_token_id_resolution():
+    """Eagle3 doesn't mask inputs, so resolving mask_token_id for it would just
+    load a tokenizer for no reason.
+    """
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        speculator_type=SpeculatorType.EAGLE3,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+    )
+
+    script = _render_speculator_training_script(trainer)
+
+    assert 'if speculator_type in ("dflash", "dflash2", "dspark"):' in script
+
+
+def test_speculator_type_unsupported_rejected():
+    """Only EAGLE3, DFLASH, DFLASH2, and DSPARK are currently supported."""
+
+    class _FakeSpeculatorType:
+        value = "mtp"
+
+    with pytest.raises(NotImplementedError, match="Currently supported types"):
         SpeculativeDecodingTrainer(
             verifier_model="Qwen/Qwen3-8B",
             mode=SpeculatorMode.TRAIN_ONLY,
-            speculator_type=SpeculatorType.DFLASH,
+            speculator_type=_FakeSpeculatorType(),
             training_resources={"nvidia.com/gpu": 1},
             hidden_states_path="pvc://test-pvc/hidden_states",
             data_path="pvc://test-pvc/arrow_dataset",
             output_dir="pvc://test-pvc/output",
         )
+
+
+def test_training_kwargs_routes_between_model_and_trainer_config():
+    """training_kwargs keys are routed to from_training_args/get_trainer_kwargs
+    (model-level) or TrainerConfig (trainer-level) based on TrainerConfig._fields,
+    so DFlash-family hyperparameters (e.g. block_size) never hit TrainerConfig's
+    strict constructor.
+    """
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        speculator_type=SpeculatorType.DFLASH,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 16, 29, 31],
+            training_kwargs=SpeculatorsKwargs(block_size=16, optimizer="muon"),
+        ),
+    )
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+
+    assert "training_kwargs={'block_size': 16, 'optimizer': 'muon'}" in script
+    assert (
+        "trainer_overrides = {k: v for k, v in extra_kwargs.items() if k in TrainerConfig._fields}"
+        in script
+    )
+    assert "model_kwargs=extra_kwargs" in script
+    assert "model_trainer_kwargs.update(extra_kwargs)" in script
+    assert "trainer_config_kwargs.update(trainer_overrides)" in script
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dflash2", "dspark"])
+def test_update_draft_config_for_inference_dflash_key(tmp_path, speculator_type):
+    """DFlash-family configs use 'aux_hidden_state_layer_ids', not the Eagle3 key."""
+    draft_path = tmp_path / "0"
+    draft_path.mkdir()
+    draft_config_path = draft_path / "config.json"
+    draft_config_path.write_text(json.dumps({"aux_hidden_state_layer_ids": [2, 16, 29, 31]}))
+
+    _update_draft_config_for_inference(
+        str(tmp_path), target_hidden_size=1024, speculator_type=speculator_type
+    )
+
+    draft_config = json.loads(draft_config_path.read_text())
+    assert draft_config["aux_hidden_state_layer_ids"] == [2, 16, 29]
+    assert draft_config["target_hidden_size"] == 1024
+    assert "eagle_aux_hidden_state_layer_ids" not in draft_config
 
 
 def test_train_only_script_uses_speculators_data_and_distributed_apis():
@@ -3140,12 +3275,15 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
     assert 'split="train"' in script
     assert 'split="val"' in script
     assert "num_target_layers=len(target_layer_ids) - 1" in script
-    assert "preprocess=shift_batch" in script
+    assert "preprocess=preprocess_fn" in script
+    assert 'if speculator_type == "eagle3":' in script
+    assert "from speculators.models.eagle3.data import shift_batch" in script
+    assert "preprocess_fn = shift_batch" in script
     assert "maybe_setup_distributed()" in script
     assert "create_collate_fn" not in script
     assert "type(model).get_trainer_kwargs(" in script
-    assert 'loss_fn="kl_div"' in script
-    assert 'loss_implementation="fused"' in script
+    assert '"loss_fn": "kl_div"' in script
+    assert '"loss_implementation": "fused"' in script
     assert '"train_call_kwargs": train_call_kwargs' in script
     assert '"val_call_kwargs": val_call_kwargs' in script
     assert "training_kwargs={}" in script
@@ -3186,8 +3324,8 @@ def test_data_preprocessing_receives_vllm_render_endpoint(mode):
     assert 'preprocess_kwargs["render_endpoint"] = render_endpoint' in script
     assert "render_endpoint=vllm_base" in script
     if mode == SpeculatorMode.ONLINE:
-        assert "preprocess=shift_batch" in script
+        assert "preprocess=preprocess_fn" in script
         assert "type(model).get_trainer_kwargs(" in script
     else:
-        assert "preprocess=shift_batch" not in script
+        assert "preprocess=preprocess_fn" not in script
         assert "type(model).get_trainer_kwargs(" not in script
