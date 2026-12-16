@@ -122,6 +122,7 @@ async def _worker(  # noqa: C901
     cancel_event: asyncio.Event,
     failure_tracker: _FailureTracker | None,
     stats: dict[str, Any],
+    trainer_hidden_states_dir: str | None = None,
 ):
     """Worker that pulls items from queue and sends them to the vLLM endpoint."""
     while True:
@@ -149,6 +150,9 @@ async def _worker(  # noqa: C901
                     max_retries=max_retries,
                 )
                 vllm_s = time.perf_counter() - t_vllm
+            if trainer_hidden_states_dir:
+                filename = os.path.basename(hidden_states_path)
+                hidden_states_path = os.path.join(trainer_hidden_states_dir, filename)
             lock_path = hidden_states_path + ".lock"
             if Path(lock_path).exists():  # noqa: ASYNC240
                 await wait_for_lock_async(lock_path)
@@ -261,6 +265,7 @@ async def _generate_and_save_hidden_states(
     max_consecutive_errors: int | None,
     world_size: int,
     rank: int,
+    trainer_hidden_states_dir: str | None = None,
 ):
     dataset = load_from_disk(preprocessed_data)
 
@@ -343,6 +348,7 @@ async def _generate_and_save_hidden_states(
                         cancel_event,
                         failure_tracker,
                         stats,
+                        trainer_hidden_states_dir=trainer_hidden_states_dir,
                     )
                 )
                 for _ in range(concurrency * 2)
@@ -481,6 +487,16 @@ def generate_offline_data(
             ),
         ),
     ] = 0,
+    hidden_states_dir: Annotated[
+        str | None,
+        typer.Option(
+            help=(
+                "Trainer-visible directory for the files returned by vLLM. "
+                "Use when the shared PVC is mounted at a different absolute path "
+                "in the vLLM and Trainer containers."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Generate hidden states offline from a vLLM server.
 
@@ -511,6 +527,7 @@ def generate_offline_data(
                 max_consecutive_errors=max_consecutive_errors,
                 world_size=world_size,
                 rank=rank,
+                trainer_hidden_states_dir=hidden_states_dir,
             )
         )
     except KeyboardInterrupt:

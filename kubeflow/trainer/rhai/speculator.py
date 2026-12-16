@@ -1256,7 +1256,9 @@ def _speculator_data_only(
         "--rank",
         str(rank),
     ]
-    if not hidden_states_path:
+    if hidden_states_path:
+        datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])
+    else:
         datagen_cmd.extend(["--model", verifier_model])
     if max_samples is not None:
         datagen_cmd.extend(["--max-samples", str(max_samples)])

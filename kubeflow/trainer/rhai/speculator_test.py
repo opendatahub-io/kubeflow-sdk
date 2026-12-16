@@ -1607,6 +1607,13 @@ def test_data_only_script_uses_local_offline_generation_script():
     embedded_script = base64.b64decode(ast.literal_eval(encoded_script))
     local_script = Path(__file__).parent / "scripts" / "generate_offline_data.py"
     assert embedded_script == local_script.read_bytes()
+    embedded_source = embedded_script.decode("utf-8")
+    assert "if trainer_hidden_states_dir:" in embedded_source
+    assert "filename = os.path.basename(hidden_states_path)" in embedded_source
+    assert (
+        "hidden_states_path = os.path.join(trainer_hidden_states_dir, filename)" in embedded_source
+    )
+    assert "hidden_states_dir = Path(output)" in embedded_source
 
 
 def test_data_only_regeneration_uses_speculators_cli():
@@ -2924,9 +2931,9 @@ def test_offline_requires_hidden_states_path():
     print("test execution complete")
 
 
-def test_offline_script_skips_model_arg_with_hidden_states_path():
-    """Test that OFFLINE script skips --model when hidden_states_path is set."""
-    print("Executing test: OFFLINE script skips --model with hidden_states_path")
+def test_offline_script_passes_trainer_hidden_states_dir():
+    """Pass the Trainer-visible PVC path to remap server-returned file names."""
+    print("Executing test: OFFLINE passes Trainer-visible hidden states path")
 
     trainer = SpeculativeDecodingTrainer(
         verifier_model="pvc://shared/speculator/models/Qwen3-8B",
@@ -2941,10 +2948,10 @@ def test_offline_script_skips_model_arg_with_hidden_states_path():
 
     script = _render_speculator_training_script(trainer)
 
-    assert "if not hidden_states_path:" in script
+    assert "if hidden_states_path:" in script
     assert "hidden_states_dir = hidden_states_path or os.path.join" in script
     assert '"--output"' in script
-    assert '"--hidden-states-dir"' not in script
+    assert 'datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])' in script
 
     print("test execution complete")
 
