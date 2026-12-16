@@ -164,6 +164,15 @@ class SpeculatorsKwargs:
 
     Args:
         **kwargs: Raw upstream keyword arguments.
+
+    Example:
+        config = SpeculatorConfig(
+            preprocessing_kwargs=SpeculatorsKwargs(
+                skip_token_freq=False,
+                minimum_valid_tokens=12,
+            ),
+            training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+        )
     """
 
     _kwargs: dict[str, Any] = field(repr=False)
@@ -241,8 +250,8 @@ class SpeculatorConfig:
     log_freq: int = 1
     resume_from_checkpoint: bool = False
     datagen_concurrency: int = 4
-    preprocessing_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
-    training_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
+    preprocessing_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs, kw_only=True)
+    training_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs, kw_only=True)
     target_layer_ids: list[int] | None = None
     from_pretrained: str | None = None
     vllm_speculative_config: VLLMSpeculativeConfig | None = None
@@ -321,7 +330,11 @@ class SpeculativeDecodingTrainer:
             JSON/JSONL dataset. Only supported in DATA_ONLY, OFFLINE, and ONLINE modes.
         vllm_endpoint: URL of self-managed vLLM endpoint for hidden state extraction.
             Required for OFFLINE mode. Optional for DATA_ONLY mode (skips sidecar).
-            Example: ``"http://vllm-verifier-svc:8000/v1"``.
+            Example: ``"http://vllm-verifier-svc:8000/v1"``. The server must mount
+            the same PVC used for ``hidden_states_path``/``output_dir`` at the
+            identical absolute path as the Trainer pod: extraction moves files by
+            local path, not over HTTP, so a mismatched mount point fails with
+            ``FileNotFoundError``.
         vllm_readiness_timeout_minutes: Maximum time in minutes to wait for the vLLM
             server to become ready. The server may take longer for large models that
             require downloading or loading into GPU memory. Increase this value if your
@@ -345,7 +358,7 @@ class SpeculativeDecodingTrainer:
     draft_vocab_size: int | None = None
     vllm_resources: dict | None = None
     vllm_gpu_memory_utilization: float = 0.9
-    vllm_max_model_len: int | None = None
+    vllm_max_model_len: int | None = field(default=None, kw_only=True)
     config: SpeculatorConfig | None = None
     packages_to_install: list[str] | None = None
     pip_index_urls: list[str] = field(
@@ -972,19 +985,11 @@ def _setup_eagle3_model(
         "t2d": t2d,
     }
     if target_layer_ids is not None:
-        from_training_kwargs["target_layer_ids"] = target_layer_ids
+        # The verifier target layer isn't part of Eagle3's model input: passing
+        # only the first three here sizes fc/input_norm correctly at construction,
+        # matching what training actually concatenates.
+        from_training_kwargs["target_layer_ids"] = target_layer_ids[:-1]
     model = Eagle3DraftModel.from_training_args(verifier_config, **from_training_kwargs)
-
-    if target_layer_ids is not None:
-        # EAGLE3's FC layer is built for all four target layers, but the training
-        # dataset concatenates only the three input hidden-state layers.
-        correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size
-        if model.fc.in_features != correct_in_features:
-            model.fc = torch.nn.Linear(
-                correct_in_features,
-                verifier_config.hidden_size,
-                bias=False,
-            ).to(dtype=model.fc.weight.dtype)
 
     return model, verifier_config
 

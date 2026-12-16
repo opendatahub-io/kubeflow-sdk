@@ -33,6 +33,7 @@ from kubeflow.trainer.rhai.speculator import (
     SpeculatorType,
     VLLMSpeculativeConfig,
     _render_speculator_training_script,
+    _setup_eagle3_model,
     _update_draft_config_for_inference,
     apply_speculator_sidecar_overrides,
     get_trainer_cr_from_speculator_trainer,
@@ -75,6 +76,20 @@ def test_speculators_kwargs_preserves_upstream_values():
 def test_speculator_config_requires_speculators_kwargs_objects():
     with pytest.raises(ValueError, match="preprocessing_kwargs must be a SpeculatorsKwargs"):
         SpeculatorConfig(preprocessing_kwargs={"skip_token_freq": False})
+
+
+def test_new_config_fields_are_keyword_only():
+    """New options don't shift the existing positional dataclass arguments."""
+    from inspect import Parameter, signature
+
+    config_parameters = signature(SpeculatorConfig).parameters
+    assert config_parameters["preprocessing_kwargs"].kind is Parameter.KEYWORD_ONLY
+    assert config_parameters["training_kwargs"].kind is Parameter.KEYWORD_ONLY
+    assert config_parameters["target_layer_ids"].kind is Parameter.POSITIONAL_OR_KEYWORD
+
+    trainer_parameters = signature(_SpeculativeDecodingTrainer).parameters
+    assert trainer_parameters["vllm_max_model_len"].kind is Parameter.KEYWORD_ONLY
+    assert trainer_parameters["config"].kind is Parameter.POSITIONAL_OR_KEYWORD
 
 
 def test_data_only_rejects_training_kwargs():
@@ -3125,7 +3140,7 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
         hidden_states_path="pvc://test-pvc/hidden_states",
         data_path="pvc://test-pvc/arrow_dataset",
         output_dir="pvc://test-pvc/output",
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(norm_before_fc=True, target_layer_ids=[2, 16, 29, 31]),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -3149,9 +3164,9 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
     assert '"train_call_kwargs": train_call_kwargs' in script
     assert '"val_call_kwargs": val_call_kwargs' in script
     assert "training_kwargs={}" in script
-    assert (
-        "correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size" in script
-    )
+    assert 'from_training_kwargs["target_layer_ids"] = target_layer_ids[:-1]' in script
+    assert "correct_in_features" not in script
+    assert "norm_before_fc=True" in script
 
     trainer_config_start = script.index("trainer_config_kwargs = {")
     trainer_config_end = script.index(
@@ -3160,6 +3175,73 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
     trainer_config_block = script[trainer_config_start:trainer_config_end]
     assert "is_distributed=" not in trainer_config_block
     assert "local_rank=" not in trainer_config_block
+
+
+def test_eagle3_model_receives_only_auxiliary_layer_ids(tmp_path, monkeypatch):
+    """The verifier target layer isn't part of Eagle3's normalized model input."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    captured_kwargs = {}
+
+    class FakeAutoConfig:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return SimpleNamespace(
+                vocab_size=16,
+                hidden_size=8,
+                num_hidden_layers=32,
+                layer_types=[],
+            )
+
+    class FakeEagle3DraftModel:
+        @classmethod
+        def from_training_args(cls, verifier_config, **kwargs):
+            captured_kwargs.update(kwargs)
+            return object()
+
+    package_names = (
+        "speculators",
+        "speculators.models",
+        "speculators.models.eagle3",
+        "speculators.train",
+    )
+    for package_name in package_names:
+        package = ModuleType(package_name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, package_name, package)
+
+    eagle3_module = ModuleType("speculators.models.eagle3.core")
+    eagle3_module.Eagle3DraftModel = FakeEagle3DraftModel
+    monkeypatch.setitem(sys.modules, "speculators.models.eagle3.core", eagle3_module)
+
+    vocab_mapping_module = ModuleType("speculators.train.vocab_mapping")
+
+    def unexpected_vocab_mapping(**kwargs):
+        raise AssertionError("vocab mapping should not be built without token frequencies")
+
+    vocab_mapping_module.build_vocab_mappings_from_distribution = unexpected_vocab_mapping
+    monkeypatch.setitem(sys.modules, "speculators.train.vocab_mapping", vocab_mapping_module)
+
+    numpy_module = ModuleType("numpy")
+    torch_module = ModuleType("torch")
+    transformers_module = ModuleType("transformers")
+    transformers_module.AutoConfig = FakeAutoConfig
+    monkeypatch.setitem(sys.modules, "numpy", numpy_module)
+    monkeypatch.setitem(sys.modules, "torch", torch_module)
+    monkeypatch.setitem(sys.modules, "transformers", transformers_module)
+
+    target_layer_ids = [2, 16, 29, 31]
+    _setup_eagle3_model(
+        verifier_model="Qwen/Qwen3-8B",
+        data_path=str(tmp_path),
+        norm_before_fc=True,
+        target_layer_ids=target_layer_ids,
+    )
+
+    assert captured_kwargs["target_layer_ids"] == [2, 16, 29]
+    assert captured_kwargs["norm_before_fc"] is True
+    assert target_layer_ids == [2, 16, 29, 31]
 
 
 @pytest.mark.parametrize(
