@@ -1608,6 +1608,8 @@ def test_data_only_script_uses_local_offline_generation_script():
     local_script = Path(__file__).parent / "scripts" / "generate_offline_data.py"
     assert embedded_script == local_script.read_bytes()
     embedded_source = embedded_script.decode("utf-8")
+    assert 'if __name__ == "__main__":' in embedded_source
+    assert "typer.run(generate_offline_data)" in embedded_source
     assert "if trainer_hidden_states_dir:" in embedded_source
     assert "filename = os.path.basename(hidden_states_path)" in embedded_source
     assert (
