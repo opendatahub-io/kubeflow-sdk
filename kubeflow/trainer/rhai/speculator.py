@@ -1231,12 +1231,18 @@ def _speculator_data_only(
         flush=True,
     )
 
+    script_path = "/tmp/generate_offline_data.py"
+    if not os.path.exists(script_path):
+        import base64
+
+        script_content = base64.b64decode(_DATAGEN_SCRIPT_B64).decode("utf-8")  # noqa: F821
+        with open(script_path, "w") as f:
+            f.write(script_content)
+
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     datagen_cmd = [
         sys.executable,
-        "-m",
-        "speculators",
-        "generate-offline-data",
+        script_path,
         "--preprocessed-data",
         save_path,
         "--endpoint",
@@ -1779,7 +1785,9 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
     Returns:
         Python source code string for the training script.
     """
+    import base64
     import inspect
+    from pathlib import Path
     import textwrap
 
     from kubeflow.trainer.rhai.utils import parse_output_dir_uri
@@ -1835,6 +1843,9 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         script += "\n\n"
 
     if needs_data:
+        datagen_script_path = Path(__file__).parent / "scripts" / "generate_offline_data.py"
+        datagen_script_b64 = base64.b64encode(datagen_script_path.read_bytes()).decode("ascii")
+        script += f"_DATAGEN_SCRIPT_B64 = {datagen_script_b64!r}\n\n"
         script += textwrap.dedent(inspect.getsource(_speculator_data_only))
 
     if needs_train:

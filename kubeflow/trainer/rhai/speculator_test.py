@@ -1571,8 +1571,12 @@ def test_data_only_script_passes_world_size_and_rank():
     print("test execution complete")
 
 
-def test_data_only_script_uses_speculators_cli():
-    """Test that DATA_ONLY invokes the packaged offline-generation command."""
+def test_data_only_script_uses_local_offline_generation_script():
+    """Test DATA_ONLY embeds and runs the bundled Speculators 0.9.0 script."""
+    import ast
+    import base64
+    from pathlib import Path
+
     trainer = SpeculativeDecodingTrainer(
         verifier_model="meta-llama/Llama-3.1-8B-Instruct",
         mode=SpeculatorMode.DATA_ONLY,
@@ -1586,14 +1590,23 @@ def test_data_only_script_uses_speculators_cli():
     script = _render_speculator_training_script(trainer)
     compile(script, "<test>", "exec")
 
-    assert '"-m"' in script
-    assert '"speculators"' in script
-    assert '"generate-offline-data"' in script
+    assert "_DATAGEN_SCRIPT_B64" in script
+    assert "base64.b64decode(_DATAGEN_SCRIPT_B64)" in script
+    assert 'script_path = "/tmp/generate_offline_data.py"' in script
+    assert "sys.executable,\n        script_path" in script
     assert '"--preprocessed-data"' in script
     assert '"--output"' in script
     assert "preprocessing_kwargs={}" in script
-    assert "_DATAGEN_SCRIPT_B64" not in script
     assert "/tmp/data_generation_offline.py" not in script
+
+    encoded_script = next(
+        line.partition("=")[2].strip()
+        for line in script.splitlines()
+        if line.startswith("_DATAGEN_SCRIPT_B64 = ")
+    )
+    embedded_script = base64.b64decode(ast.literal_eval(encoded_script))
+    local_script = Path(__file__).parent / "scripts" / "generate_offline_data.py"
+    assert embedded_script == local_script.read_bytes()
 
 
 def test_data_only_regeneration_uses_speculators_cli():
