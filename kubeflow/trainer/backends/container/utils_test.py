@@ -12,18 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+<<<<<<< HEAD
 from unittest.mock import MagicMock, patch
 
+=======
+>>>>>>> upstream/main
 import pytest
 
 from kubeflow.common.constants import UNKNOWN
 from kubeflow.test.common import FAILED, SUCCESS, TestCase
 from kubeflow.trainer.backends.container import utils as container_utils
+<<<<<<< HEAD
 from kubeflow.trainer.backends.container.types import ContainerBackendConfig
+=======
+>>>>>>> upstream/main
 from kubeflow.trainer.constants import constants
 from kubeflow.trainer.types import types
 
 
+<<<<<<< HEAD
 # -------------------------------------------------------
 # create_workdir
 # -------------------------------------------------------
@@ -49,6 +56,8 @@ def _sample_train_func():
     return x
 
 
+=======
+>>>>>>> upstream/main
 def simple_train_func():
     print("Training...")
 
@@ -57,6 +66,7 @@ def simple_train_func():
     "test_case",
     [
         TestCase(
+<<<<<<< HEAD
             name="training script without func_args",
             expected_status=SUCCESS,
             config={"func_args": None},
@@ -127,6 +137,8 @@ def test_build_environment(test_case: TestCase):
     "test_case",
     [
         TestCase(
+=======
+>>>>>>> upstream/main
             name="no packages returns empty string",
             expected_status=SUCCESS,
             config={"packages": None},
@@ -209,6 +221,7 @@ def test_build_pip_install_cmd(test_case: TestCase):
     print("test execution complete")
 
 
+<<<<<<< HEAD
 # -------------------------------------------------------
 # container_status_to_trainjob_status
 # -------------------------------------------------------
@@ -263,6 +276,8 @@ def test_container_status_to_trainjob_status(test_case: TestCase):
 # -------------------------------------------------------
 # aggregate_status_from_containers
 # -------------------------------------------------------
+=======
+>>>>>>> upstream/main
 @pytest.mark.parametrize(
     "test_case",
     [
@@ -285,10 +300,17 @@ def test_container_status_to_trainjob_status(test_case: TestCase):
             expected_output=constants.TRAINJOB_COMPLETE,
         ),
         TestCase(
+<<<<<<< HEAD
             name="complete with unknown is complete",
             expected_status=SUCCESS,
             config={"statuses": [constants.TRAINJOB_COMPLETE, UNKNOWN]},
             expected_output=constants.TRAINJOB_COMPLETE,
+=======
+            name="complete with unknown is not complete",
+            expected_status=SUCCESS,
+            config={"statuses": [constants.TRAINJOB_COMPLETE, UNKNOWN]},
+            expected_output=UNKNOWN,
+>>>>>>> upstream/main
         ),
         TestCase(
             name="failed takes precedence",
@@ -318,6 +340,7 @@ def test_aggregate_status_from_containers(test_case: TestCase):
     print("test execution complete")
 
 
+<<<<<<< HEAD
 # -------------------------------------------------------
 # maybe_pull_image
 # -------------------------------------------------------
@@ -574,6 +597,8 @@ def test_get_model_initializer(test_case: TestCase):
     print("test execution complete")
 
 
+=======
+>>>>>>> upstream/main
 @pytest.mark.parametrize(
     "test_case",
     [
@@ -598,7 +623,11 @@ def test_get_model_initializer(test_case: TestCase):
         ),
     ],
 )
+<<<<<<< HEAD
 def test_get_training_script_code_validation(test_case: TestCase):
+=======
+def test_get_training_script_code(test_case: TestCase):
+>>>>>>> upstream/main
     """Test training script generation."""
 
     trainer = types.CustomTrainer(func=test_case.config["func"])

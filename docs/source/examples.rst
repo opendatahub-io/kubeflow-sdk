@@ -68,9 +68,15 @@ MLX Examples
      - MNIST
      - `Open Notebook <https://github.com/kubeflow/trainer/blob/master/examples/mlx/image-classification/mnist.ipynb>`_
    * - LLM Fine-Tuning
+<<<<<<< HEAD
      - Llama 3.2-3B
      - WikiSQL
      - `Open Notebook <https://github.com/kubeflow/trainer/blob/master/examples/mlx/language-modeling/fine-tune-llama.ipynb>`_
+=======
+     - Qwen2.5-1.5B
+     - WikiSQL
+     - `Open Notebook <https://github.com/kubeflow/trainer/blob/master/examples/mlx/language-modeling/fine-tune-qwen.ipynb>`_
+>>>>>>> upstream/main
 
 TorchTune Examples
 ------------------

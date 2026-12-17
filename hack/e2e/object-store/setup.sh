@@ -93,6 +93,11 @@ echo "Running seed Job in namespace '${PRIMARY_CLIENT_NS}'..."
 kubectl delete job e2e-s3-seed -n "${PRIMARY_CLIENT_NS}" --ignore-not-found
 
 export E2E_S3_BUCKETS E2E_S3_SEED
+<<<<<<< HEAD
+=======
+# envsubst takes the literal variable names to substitute, so no expansion here.
+# shellcheck disable=SC2016
+>>>>>>> upstream/main
 envsubst '${E2E_S3_BUCKETS} ${E2E_S3_SEED}' < "${SCRIPT_DIR}/seed-job.yaml" | kubectl apply -n "${PRIMARY_CLIENT_NS}" -f -
 
 echo "Waiting for seed Job to complete..."
