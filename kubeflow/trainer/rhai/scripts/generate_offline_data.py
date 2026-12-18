@@ -15,15 +15,18 @@ Usage::
 import asyncio
 import logging
 import os
-from pathlib import Path
 import shutil
 import sys
 import time
+from pathlib import Path
 from typing import Annotated, Any
 
-from datasets import load_from_disk
 import openai
+import typer
+from datasets import load_from_disk
 from safetensors.torch import load_file
+from tqdm import tqdm
+
 from speculators.data_generation.offline import (
     check_hidden_states,
     find_corrupt_hidden_state_indices,
@@ -38,8 +41,6 @@ from speculators.data_generation.vllm_client import (
 )
 from speculators.train.data import build_client_item
 from speculators.train.logger import setup_root_logger
-from tqdm import tqdm
-import typer
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,9 @@ def _drop_unreadable_cached_files(
     if not existing_file_indices:
         return existing_file_indices
 
-    corrupt = find_corrupt_hidden_state_indices(hidden_states_dir, existing_file_indices)
+    corrupt = find_corrupt_hidden_state_indices(
+        hidden_states_dir, existing_file_indices
+    )
     if not corrupt:
         logger.info(
             "Verified %d cached hidden-states file(s) are readable",
@@ -156,7 +159,9 @@ async def _worker(  # noqa: C901
 
             async with write_semaphore:
                 t_write = time.perf_counter()
-                await asyncio.to_thread(shutil.move, hidden_states_path, target_hidden_states_path)
+                await asyncio.to_thread(
+                    shutil.move, hidden_states_path, target_hidden_states_path
+                )
                 write_s = time.perf_counter() - t_write
                 if validate_outputs:
 
@@ -170,7 +175,9 @@ async def _worker(  # noqa: C901
                     await asyncio.to_thread(_load_and_check)
         except Exception as e:
             if fail_on_error:
-                logger.exception("Fatal: sample %d aborted with --fail-on-error: %s", idx, e)
+                logger.exception(
+                    "Fatal: sample %d aborted with --fail-on-error: %s", idx, e
+                )
                 logging.shutdown()
                 os._exit(1)
             logger.warning("Skipping sample %d due to error: %s", idx, e)
@@ -200,7 +207,9 @@ async def _worker(  # noqa: C901
             if elapsed > 0 and stats["ok"] > 0:
                 postfix["rps"] = f"{stats['ok'] / elapsed:.1f}"
                 postfix["vllm"] = f"{stats['total_vllm_s'] / stats['ok'] * 1000:.0f}ms"
-                postfix["write"] = f"{stats['total_write_s'] / stats['ok'] * 1000:.0f}ms"
+                postfix["write"] = (
+                    f"{stats['total_write_s'] / stats['ok'] * 1000:.0f}ms"
+                )
             pbar.set_postfix(postfix, refresh=False)
             pbar.update(1)
             queue.task_done()
@@ -236,7 +245,9 @@ async def _shutdown_workers(workers, queue, cancel_event):
     results = await asyncio.gather(*workers, return_exceptions=True)
 
     for result in results:
-        if isinstance(result, Exception) and not isinstance(result, asyncio.CancelledError):
+        if isinstance(result, Exception) and not isinstance(
+            result, asyncio.CancelledError
+        ):
             raise result
 
 
@@ -265,7 +276,9 @@ async def _generate_and_save_hidden_states(
     hidden_states_dir.mkdir(parents=True, exist_ok=True)
 
     existing_file_indices = get_existing_hidden_state_indices(hidden_states_dir)
-    existing_file_indices = _drop_unreadable_cached_files(hidden_states_dir, existing_file_indices)
+    existing_file_indices = _drop_unreadable_cached_files(
+        hidden_states_dir, existing_file_indices
+    )
     num_samples = len(dataset)
 
     to_process = get_indices_to_process(
@@ -299,11 +312,14 @@ async def _generate_and_save_hidden_states(
         max_consec = concurrency
     failure_tracker = _FailureTracker(max_consec) if not fail_on_error else None
 
-    async with openai.AsyncOpenAI(base_url=endpoint, api_key="EMPTY", max_retries=0) as client:
+    async with openai.AsyncOpenAI(
+        base_url=endpoint, api_key="EMPTY", max_retries=0
+    ) as client:
         list_models = await client.models.list()
         if not list_models.data:
             raise RuntimeError(
-                "No models found on the vLLM server. Make sure the server is fully loaded."
+                "No models found on the vLLM server. "
+                "Make sure the server is fully loaded."
             )
         model_id = list_models.data[0].id
         if model and model != model_id:
@@ -355,7 +371,9 @@ async def _generate_and_save_hidden_states(
     num_saved = len(to_process) - len(skipped_indices)
     logger.info(f"Saved {num_saved} new data points to {hidden_states_dir}")
     if skipped_indices:
-        logger.warning(f"Skipped {len(skipped_indices)} samples due to errors: {skipped_indices}")
+        logger.warning(
+            f"Skipped {len(skipped_indices)} samples due to errors: {skipped_indices}"
+        )
 
 
 def generate_offline_data(
