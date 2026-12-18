@@ -33,6 +33,7 @@ from kubeflow.trainer.rhai.speculator import (
     SpeculatorType,
     VLLMSpeculativeConfig,
     _render_speculator_training_script,
+    _setup_eagle3_model,
     _update_draft_config_for_inference,
     apply_speculator_sidecar_overrides,
     get_trainer_cr_from_speculator_trainer,
@@ -75,6 +76,20 @@ def test_speculators_kwargs_preserves_upstream_values():
 def test_speculator_config_requires_speculators_kwargs_objects():
     with pytest.raises(ValueError, match="preprocessing_kwargs must be a SpeculatorsKwargs"):
         SpeculatorConfig(preprocessing_kwargs={"skip_token_freq": False})
+
+
+def test_new_config_fields_are_keyword_only():
+    """New options don't shift the existing positional dataclass arguments."""
+    from inspect import Parameter, signature
+
+    config_parameters = signature(SpeculatorConfig).parameters
+    assert config_parameters["preprocessing_kwargs"].kind is Parameter.KEYWORD_ONLY
+    assert config_parameters["training_kwargs"].kind is Parameter.KEYWORD_ONLY
+    assert config_parameters["target_layer_ids"].kind is Parameter.POSITIONAL_OR_KEYWORD
+
+    trainer_parameters = signature(_SpeculativeDecodingTrainer).parameters
+    assert trainer_parameters["vllm_max_model_len"].kind is Parameter.KEYWORD_ONLY
+    assert trainer_parameters["config"].kind is Parameter.POSITIONAL_OR_KEYWORD
 
 
 def test_data_only_rejects_training_kwargs():
@@ -1558,8 +1573,12 @@ def test_data_only_script_passes_world_size_and_rank():
     print("test execution complete")
 
 
-def test_data_only_script_uses_speculators_cli():
-    """Test that DATA_ONLY invokes the packaged offline-generation command."""
+def test_data_only_script_uses_local_offline_generation_script():
+    """Test DATA_ONLY embeds and runs the bundled Speculators 0.9.0 script."""
+    import ast
+    import base64
+    from pathlib import Path
+
     trainer = SpeculativeDecodingTrainer(
         verifier_model="meta-llama/Llama-3.1-8B-Instruct",
         mode=SpeculatorMode.DATA_ONLY,
@@ -1573,14 +1592,32 @@ def test_data_only_script_uses_speculators_cli():
     script = _render_speculator_training_script(trainer)
     compile(script, "<test>", "exec")
 
-    assert '"-m"' in script
-    assert '"speculators"' in script
-    assert '"generate-offline-data"' in script
+    assert "_DATAGEN_SCRIPT_B64" in script
+    assert "base64.b64decode(_DATAGEN_SCRIPT_B64)" in script
+    assert 'script_path = "/tmp/generate_offline_data.py"' in script
+    assert "sys.executable,\n        script_path" in script
     assert '"--preprocessed-data"' in script
     assert '"--output"' in script
     assert "preprocessing_kwargs={}" in script
-    assert "_DATAGEN_SCRIPT_B64" not in script
     assert "/tmp/data_generation_offline.py" not in script
+
+    encoded_script = next(
+        line.partition("=")[2].strip()
+        for line in script.splitlines()
+        if line.startswith("_DATAGEN_SCRIPT_B64 = ")
+    )
+    embedded_script = base64.b64decode(ast.literal_eval(encoded_script))
+    local_script = Path(__file__).parent / "scripts" / "generate_offline_data.py"
+    assert embedded_script == local_script.read_bytes()
+    embedded_source = embedded_script.decode("utf-8")
+    assert 'if __name__ == "__main__":' in embedded_source
+    assert "typer.run(generate_offline_data)" in embedded_source
+    assert "if trainer_hidden_states_dir:" in embedded_source
+    assert "filename = os.path.basename(hidden_states_path)" in embedded_source
+    assert (
+        "hidden_states_path = os.path.join(trainer_hidden_states_dir, filename)" in embedded_source
+    )
+    assert "hidden_states_dir = Path(output)" in embedded_source
 
 
 def test_data_only_regeneration_uses_speculators_cli():
@@ -2662,7 +2699,7 @@ def test_online_script_contains_preprocessing():
     assert 'preprocess_kwargs["token_freq_path"]' in script
     assert "trainer_config_kwargs.update(trainer_overrides)" in script
     preprocess_start = script.index("def _preprocess_dataset(")
-    preprocess_end = script.index("\ndef _setup_draft_model(", preprocess_start)
+    preprocess_end = script.index("\ndef _setup_eagle3_model(", preprocess_start)
     preprocess_code = script[preprocess_start:preprocess_end]
     assert 'preprocess_kwargs.get("skip_token_freq", True)' in preprocess_code
     assert (
@@ -2898,9 +2935,9 @@ def test_offline_requires_hidden_states_path():
     print("test execution complete")
 
 
-def test_offline_script_skips_model_arg_with_hidden_states_path():
-    """Test that OFFLINE script skips --model when hidden_states_path is set."""
-    print("Executing test: OFFLINE script skips --model with hidden_states_path")
+def test_offline_script_passes_trainer_hidden_states_dir():
+    """Pass the Trainer-visible PVC path to remap server-returned file names."""
+    print("Executing test: OFFLINE passes Trainer-visible hidden states path")
 
     trainer = SpeculativeDecodingTrainer(
         verifier_model="pvc://shared/speculator/models/Qwen3-8B",
@@ -2915,10 +2952,10 @@ def test_offline_script_skips_model_arg_with_hidden_states_path():
 
     script = _render_speculator_training_script(trainer)
 
-    assert "if not hidden_states_path:" in script
+    assert "if hidden_states_path:" in script
     assert "hidden_states_dir = hidden_states_path or os.path.join" in script
     assert '"--output"' in script
-    assert '"--hidden-states-dir"' not in script
+    assert 'datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])' in script
 
     print("test execution complete")
 
@@ -3128,7 +3165,7 @@ def test_dflash_family_types_supported(speculator_type):
     compile(script, "<test>", "exec")
 
     assert f"speculator_type={speculator_type.value!r}" in script
-    assert "def _setup_draft_model(" in script
+    assert "def _setup_eagle3_model(" in script
     assert '"eagle3": ("speculators.models.eagle3.core", "Eagle3DraftModel")' in script
     assert '"dflash": ("speculators.models.dflash.core", "DFlashDraftModel")' in script
     assert '"dflash2": ("speculators.models.dflash2.core", "DFlash2DraftModel")' in script
@@ -3260,7 +3297,7 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
         hidden_states_path="pvc://test-pvc/hidden_states",
         data_path="pvc://test-pvc/arrow_dataset",
         output_dir="pvc://test-pvc/output",
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(norm_before_fc=True, target_layer_ids=[2, 16, 29, 31]),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -3287,9 +3324,9 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
     assert '"train_call_kwargs": train_call_kwargs' in script
     assert '"val_call_kwargs": val_call_kwargs' in script
     assert "training_kwargs={}" in script
-    assert (
-        "correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size" in script
-    )
+    assert 'from_training_kwargs["target_layer_ids"] = target_layer_ids[:-1]' in script
+    assert "correct_in_features" not in script
+    assert "norm_before_fc=True" in script
 
     trainer_config_start = script.index("trainer_config_kwargs = {")
     trainer_config_end = script.index(
@@ -3298,6 +3335,74 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
     trainer_config_block = script[trainer_config_start:trainer_config_end]
     assert "is_distributed=" not in trainer_config_block
     assert "local_rank=" not in trainer_config_block
+
+
+def test_eagle3_model_receives_only_auxiliary_layer_ids(tmp_path, monkeypatch):
+    """The verifier target layer isn't part of Eagle3's normalized model input."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    captured_kwargs = {}
+
+    class FakeAutoConfig:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return SimpleNamespace(
+                vocab_size=16,
+                hidden_size=8,
+                num_hidden_layers=32,
+                layer_types=[],
+            )
+
+    class FakeEagle3DraftModel:
+        @classmethod
+        def from_training_args(cls, verifier_config, **kwargs):
+            captured_kwargs.update(kwargs)
+            return object()
+
+    package_names = (
+        "speculators",
+        "speculators.models",
+        "speculators.models.eagle3",
+        "speculators.train",
+    )
+    for package_name in package_names:
+        package = ModuleType(package_name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, package_name, package)
+
+    eagle3_module = ModuleType("speculators.models.eagle3.core")
+    eagle3_module.Eagle3DraftModel = FakeEagle3DraftModel
+    monkeypatch.setitem(sys.modules, "speculators.models.eagle3.core", eagle3_module)
+
+    vocab_mapping_module = ModuleType("speculators.train.vocab_mapping")
+
+    def unexpected_vocab_mapping(**kwargs):
+        raise AssertionError("vocab mapping should not be built without token frequencies")
+
+    vocab_mapping_module.build_vocab_mappings_from_distribution = unexpected_vocab_mapping
+    monkeypatch.setitem(sys.modules, "speculators.train.vocab_mapping", vocab_mapping_module)
+
+    numpy_module = ModuleType("numpy")
+    torch_module = ModuleType("torch")
+    transformers_module = ModuleType("transformers")
+    transformers_module.AutoConfig = FakeAutoConfig
+    monkeypatch.setitem(sys.modules, "numpy", numpy_module)
+    monkeypatch.setitem(sys.modules, "torch", torch_module)
+    monkeypatch.setitem(sys.modules, "transformers", transformers_module)
+
+    target_layer_ids = [2, 16, 29, 31]
+    _setup_eagle3_model(
+        speculator_type="eagle3",
+        verifier_model="Qwen/Qwen3-8B",
+        data_path=str(tmp_path),
+        norm_before_fc=True,
+        target_layer_ids=target_layer_ids,
+    )
+
+    assert captured_kwargs["target_layer_ids"] == [2, 16, 29]
+    assert captured_kwargs["norm_before_fc"] is True
+    assert target_layer_ids == [2, 16, 29, 31]
 
 
 @pytest.mark.parametrize(

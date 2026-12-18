@@ -76,7 +76,7 @@ _SUPPORTED_SPECULATOR_TYPES = {
     SpeculatorType.DSPARK,
 }
 
-# The injected functions below (_setup_draft_model(), etc.) re-declare their own
+# The injected functions below (_setup_eagle3_model(), etc.) re-declare their own
 # model-class/config-key registries as string literals: they run in the training
 # container via inspect.getsource() and can't reference the SpeculatorType enum.
 
@@ -176,6 +176,15 @@ class SpeculatorsKwargs:
 
     Args:
         **kwargs: Raw upstream keyword arguments.
+
+    Example:
+        config = SpeculatorConfig(
+            preprocessing_kwargs=SpeculatorsKwargs(
+                skip_token_freq=False,
+                minimum_valid_tokens=12,
+            ),
+            training_kwargs=SpeculatorsKwargs(optimizer="muon"),
+        )
     """
 
     _kwargs: dict[str, Any] = field(repr=False)
@@ -252,8 +261,8 @@ class SpeculatorConfig:
     log_freq: int = 1
     resume_from_checkpoint: bool = False
     datagen_concurrency: int = 4
-    preprocessing_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
-    training_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs)
+    preprocessing_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs, kw_only=True)
+    training_kwargs: SpeculatorsKwargs = field(default_factory=SpeculatorsKwargs, kw_only=True)
     target_layer_ids: list[int] | None = None
     from_pretrained: str | None = None
     vllm_speculative_config: VLLMSpeculativeConfig | None = None
@@ -333,7 +342,11 @@ class SpeculativeDecodingTrainer:
             JSON/JSONL dataset. Only supported in DATA_ONLY, OFFLINE, and ONLINE modes.
         vllm_endpoint: URL of self-managed vLLM endpoint for hidden state extraction.
             Required for OFFLINE mode. Optional for DATA_ONLY mode (skips sidecar).
-            Example: ``"http://vllm-verifier-svc:8000/v1"``.
+            Example: ``"http://vllm-verifier-svc:8000/v1"``. The server must mount
+            the same PVC used for ``hidden_states_path``/``output_dir`` at the
+            identical absolute path as the Trainer pod: extraction moves files by
+            local path, not over HTTP, so a mismatched mount point fails with
+            ``FileNotFoundError``.
         vllm_readiness_timeout_minutes: Maximum time in minutes to wait for the vLLM
             server to become ready. The server may take longer for large models that
             require downloading or loading into GPU memory. Increase this value if your
@@ -357,7 +370,7 @@ class SpeculativeDecodingTrainer:
     draft_vocab_size: int | None = None
     vllm_resources: dict | None = None
     vllm_gpu_memory_utilization: float = 0.9
-    vllm_max_model_len: int | None = None
+    vllm_max_model_len: int | None = field(default=None, kw_only=True)
     config: SpeculatorConfig | None = None
     packages_to_install: list[str] | None = None
     pip_index_urls: list[str] = field(
@@ -900,7 +913,7 @@ def _preprocess_dataset(
     return len(dataset)
 
 
-def _setup_draft_model(
+def _setup_eagle3_model(
     speculator_type: str,
     verifier_model: str,
     data_path: str,
@@ -915,7 +928,9 @@ def _setup_draft_model(
     rank: int = 0,
     model_kwargs: dict | None = None,
 ):
-    """Build a draft model with vocab mappings. Shared helper injected via inspect.getsource().
+    """Build a speculator draft model with vocab mappings.
+
+    This shared helper is injected via inspect.getsource().
 
     Supports Eagle3, DFlash, DFlash2, and DSpark via each architecture's
     ``from_training_args``. ``model_kwargs`` forwards any extra keys from
@@ -1006,7 +1021,9 @@ def _setup_draft_model(
         "t2d": t2d,
     }
     if target_layer_ids is not None:
-        from_training_kwargs["target_layer_ids"] = target_layer_ids
+        # The verifier target layer isn't part of the draft model's input; its
+        # final ID is reserved for the distillation target used by CollateFn.
+        from_training_kwargs["target_layer_ids"] = target_layer_ids[:-1]
     if speculator_type in ("dflash", "dflash2", "dspark"):
         # The DFlash family masks anchor tokens in forward() and raises if
         # mask_token_id is unset; Eagle3 doesn't use masking.
@@ -1022,18 +1039,6 @@ def _setup_draft_model(
     # override any of the defaults above or add architecture-specific extras.
     from_training_kwargs.update(model_kwargs or {})
     model = draft_model_cls.from_training_args(verifier_config, **from_training_kwargs)
-
-    if target_layer_ids is not None and hasattr(model, "fc"):
-        # Eagle3 and the DFlash family (DFlash, DFlash2, DSpark) all build their FC
-        # layer from the full target_layer_ids count, but training only concatenates
-        # the N-1 input hidden-state layers (the last id is the distillation target).
-        correct_in_features = (len(target_layer_ids) - 1) * verifier_config.hidden_size
-        if model.fc.in_features != correct_in_features:
-            model.fc = torch.nn.Linear(
-                correct_in_features,
-                verifier_config.hidden_size,
-                bias=False,
-            ).to(dtype=model.fc.weight.dtype)
 
     return model, verifier_config
 
@@ -1285,12 +1290,18 @@ def _speculator_data_only(
         flush=True,
     )
 
+    script_path = "/tmp/generate_offline_data.py"
+    if not os.path.exists(script_path):
+        import base64
+
+        script_content = base64.b64decode(_DATAGEN_SCRIPT_B64).decode("utf-8")  # noqa: F821
+        with open(script_path, "w") as f:
+            f.write(script_content)
+
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     datagen_cmd = [
         sys.executable,
-        "-m",
-        "speculators",
-        "generate-offline-data",
+        script_path,
         "--preprocessed-data",
         save_path,
         "--endpoint",
@@ -1304,7 +1315,9 @@ def _speculator_data_only(
         "--rank",
         str(rank),
     ]
-    if not hidden_states_path:
+    if hidden_states_path:
+        datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])
+    else:
         datagen_cmd.extend(["--model", verifier_model])
     if max_samples is not None:
         datagen_cmd.extend(["--max-samples", str(max_samples)])
@@ -1413,7 +1426,7 @@ def _speculator_train_only(
     rank = get_rank()
     is_distributed = speculators_is_distributed()
 
-    model, verifier_config = _setup_draft_model(
+    model, verifier_config = _setup_eagle3_model(
         speculator_type=speculator_type,
         verifier_model=verifier_model,
         data_path=data_path,
@@ -1519,7 +1532,6 @@ def _speculator_train_only(
     }
     trainer_config_kwargs.update(trainer_overrides)
     config = TrainerConfig(**trainer_config_kwargs)
-
     if resume_from_checkpoint and rank == 0:
         interrupted_path = Path(save_path) / "interrupted"
         if interrupted_path.exists():
@@ -1656,7 +1668,7 @@ def _speculator_online(
 
     trainer_overrides = {k: v for k, v in extra_kwargs.items() if k in TrainerConfig._fields}
 
-    model, verifier_config = _setup_draft_model(
+    model, verifier_config = _setup_eagle3_model(
         speculator_type=speculator_type,
         verifier_model=verifier_model,
         data_path=data_dir,
@@ -1866,7 +1878,9 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
     Returns:
         Python source code string for the training script.
     """
+    import base64
     import inspect
+    from pathlib import Path
     import textwrap
 
     from kubeflow.trainer.rhai.utils import parse_output_dir_uri
@@ -1910,7 +1924,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         script += "\n\n"
 
     if needs_model_helper:
-        script += textwrap.dedent(inspect.getsource(_setup_draft_model))
+        script += textwrap.dedent(inspect.getsource(_setup_eagle3_model))
         script += "\n\n"
         script += textwrap.dedent(inspect.getsource(_update_draft_config_for_inference))
         script += "\n\n"
@@ -1922,6 +1936,9 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         script += "\n\n"
 
     if needs_data:
+        datagen_script_path = Path(__file__).parent / "scripts" / "generate_offline_data.py"
+        datagen_script_b64 = base64.b64encode(datagen_script_path.read_bytes()).decode("ascii")
+        script += f"_DATAGEN_SCRIPT_B64 = {datagen_script_b64!r}\n\n"
         script += textwrap.dedent(inspect.getsource(_speculator_data_only))
 
     if needs_train:
