@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import inspect
 import json
+import math
 import textwrap
 from typing import Any
 
@@ -59,14 +60,26 @@ class SpeculatorType(Enum):
     Args:
         EAGLE3: Eagle3 draft model architecture.
         DFLASH: DFlash draft model architecture.
-        MTP: Multi-Token Prediction draft model architecture.
-        PEAGLE: PEAGLE draft model architecture.
+        DFLASH2: DFlash2 draft model architecture.
+        DSPARK: DSpark draft model architecture.
     """
 
     EAGLE3 = "eagle3"
     DFLASH = "dflash"
-    MTP = "mtp"
-    PEAGLE = "peagle"
+    DFLASH2 = "dflash2"
+    DSPARK = "dspark"
+
+
+_SUPPORTED_SPECULATOR_TYPES = {
+    SpeculatorType.EAGLE3,
+    SpeculatorType.DFLASH,
+    SpeculatorType.DFLASH2,
+    SpeculatorType.DSPARK,
+}
+
+# The injected functions below (_setup_eagle3_model(), etc.) re-declare their own
+# model-class/config-key registries as string literals: they run in the training
+# container via inspect.getsource() and can't reference the SpeculatorType enum.
 
 
 _SUPPORTED_DTYPES = {"bfloat16", "float16", "float32"}
@@ -225,9 +238,12 @@ class SpeculatorConfig:
         datagen_concurrency: Number of concurrent requests to vLLM for hidden state
             extraction (default: 4).
         preprocessing_kwargs: Raw upstream preprocessing kwargs for DATA_ONLY, OFFLINE,
-            and ONLINE modes.
+            and ONLINE modes. The SDK also consumes an optional ``request_timeout`` key
+            here for per-request vLLM hidden-state generation.
         training_kwargs: Raw upstream ``TrainerConfig`` kwargs for TRAIN_ONLY, OFFLINE,
             and ONLINE modes. They override matching SDK-generated trainer arguments.
+            The SDK consumes ``train_data_ratio`` from this mapping to choose the
+            train/validation split.
         target_layer_ids: Specific layer IDs for hidden state extraction. When ``None``,
             auto-selected from the verifier model architecture.
         from_pretrained: Path to a pretrained draft model to resume training from.
@@ -261,6 +277,28 @@ class SpeculatorConfig:
         for name in ("preprocessing_kwargs", "training_kwargs"):
             if not isinstance(getattr(self, name), SpeculatorsKwargs):
                 raise ValueError(f"{name} must be a SpeculatorsKwargs object.")
+        request_timeout = self.preprocessing_kwargs.to_dict().get("request_timeout", 120.0)
+        if (
+            isinstance(request_timeout, bool)
+            or not isinstance(request_timeout, (int, float))
+            or not math.isfinite(request_timeout)
+            or request_timeout <= 0
+        ):
+            raise ValueError(
+                "preprocessing_kwargs['request_timeout'] must be a positive finite number, "
+                f"got {request_timeout!r}."
+            )
+        train_data_ratio = self.training_kwargs.to_dict().get("train_data_ratio", 0.9)
+        if (
+            isinstance(train_data_ratio, bool)
+            or not isinstance(train_data_ratio, (int, float))
+            or not math.isfinite(train_data_ratio)
+            or not 0 < train_data_ratio < 1
+        ):
+            raise ValueError(
+                "training_kwargs['train_data_ratio'] must be a number between 0 and 1 "
+                f"(exclusive), got {train_data_ratio!r}."
+            )
         if self.vllm_speculative_config is not None and not isinstance(
             self.vllm_speculative_config, VLLMSpeculativeConfig
         ):
@@ -279,7 +317,8 @@ class SpeculativeDecodingTrainer:
         verifier_model: HuggingFace model ID (e.g. ``"meta-llama/Llama-3.1-8B-Instruct"``)
             or PVC URI (``pvc://<name>/<path>``) pointing to a pre-downloaded model.
         mode: Training mode (TRAIN_ONLY, DATA_ONLY, OFFLINE, or ONLINE).
-        speculator_type: Draft model architecture (default: EAGLE3).
+        speculator_type: Draft model architecture (default: EAGLE3). One of EAGLE3,
+            DFLASH, DFLASH2, or DSPARK.
         hidden_states_path: PVC URI (``pvc://<name>/<path>``) to pre-extracted hidden states
             (required for TRAIN_ONLY).
         data_path: PVC URI (``pvc://<name>/<path>``) to preprocessed Arrow dataset
@@ -387,10 +426,11 @@ class SpeculativeDecodingTrainer:
                 f"Currently supported modes: {', '.join(m.value for m in supported_modes)}."
             )
 
-        if self.speculator_type != SpeculatorType.EAGLE3:
+        if self.speculator_type not in _SUPPORTED_SPECULATOR_TYPES:
             raise NotImplementedError(
                 f"Speculator type '{self.speculator_type.value}' is not yet supported. "
-                f"Currently only '{SpeculatorType.EAGLE3.value}' is supported."
+                f"Currently supported types: "
+                f"{', '.join(t.value for t in _SUPPORTED_SPECULATOR_TYPES)}."
             )
 
         if self.config is not None:
@@ -513,10 +553,16 @@ class SpeculativeDecodingTrainer:
             if cfg.target_layer_ids is None:
                 raise ValueError(
                     f"config.target_layer_ids is required for {self.mode.name} mode "
-                    f"with a self-managed vLLM endpoint. "
-                    "Provide the layer IDs matching your vLLM configuration via "
-                    "SpeculatorConfig(target_layer_ids=[2, n//2, n-3, n]). "
-                    "See https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/#basic-usage"
+                    f"with a self-managed vLLM endpoint. Set it to the exact "
+                    "layer-id list your vLLM server extracts hidden states for: "
+                    "the N auxiliary layers the draft model trains on, plus one "
+                    "trailing layer id for the target distribution (typically the "
+                    "verifier's final hidden-state layer). If you started that "
+                    "vLLM server with the upstream launch_vllm.py CLI, this is the "
+                    "same list its --target-layer-ids resolves to, including the "
+                    "trailing layer its --include-last-layer flag adds by default. "
+                    "Set it via SpeculatorConfig(target_layer_ids=[...]). See "
+                    "https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/"
                 )
 
         if self.mode == SpeculatorMode.OFFLINE and not self.vllm_endpoint:
@@ -680,8 +726,8 @@ class SpeculativeDecodingTrainer:
         if self.config is not None and self.config.from_pretrained is not None:
             raise NotImplementedError(
                 "config.from_pretrained is not yet supported. "
-                "Eagle3DraftModel.from_training_args() does not implement checkpoint "
-                "resumption from a pretrained draft model."
+                "The Speculators draft model classes' from_training_args() does not "
+                "implement checkpoint resumption from a pretrained draft model."
             )
 
         if not isinstance(self.metrics_port, int):
@@ -764,9 +810,16 @@ class SpeculativeDecodingTrainer:
                     raise ValueError(
                         "config.target_layer_ids is required when verifier_model is a "
                         "PVC URI. The SDK cannot read the model config from the PVC to "
-                        "auto-detect layers. Provide target_layer_ids explicitly via "
-                        "SpeculatorConfig(target_layer_ids=[2, n//2, n-3, n]). "
-                        "See https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/#basic-usage"
+                        "auto-detect layers, so set it explicitly: the N auxiliary "
+                        "hidden-state layers the draft model trains on, plus one "
+                        "trailing layer id for the target distribution (typically "
+                        "the verifier's final hidden-state layer). This exact list "
+                        "is what the SDK sends to the managed vLLM sidecar for "
+                        "extraction (DATA_ONLY/ONLINE mode), or must match the "
+                        "layers already present in your pre-generated hidden-state "
+                        "data (TRAIN_ONLY mode). Set it via "
+                        "SpeculatorConfig(target_layer_ids=[...]). See "
+                        "https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/"
                     )
             else:
                 if cfg.target_layer_ids is None:
@@ -803,11 +856,15 @@ class SpeculativeDecodingTrainer:
                     self.config = cfg
 
         cfg = self.config or SpeculatorConfig()
-        if cfg.target_layer_ids is not None and len(cfg.target_layer_ids) != 4:
+        if cfg.target_layer_ids is not None and len(cfg.target_layer_ids) < 2:
             raise ValueError(
-                f"config.target_layer_ids must have exactly 4 layers, "
+                f"config.target_layer_ids must have at least 2 layers, "
                 f"got {len(cfg.target_layer_ids)}: {cfg.target_layer_ids}. "
-                f"Eagle3 training requires 4 layers (3 as input + 1 for target distribution)."
+                "It must list the N auxiliary hidden-state layers the draft "
+                "model trains on, plus one trailing layer id for the target "
+                "distribution (typically the verifier's final hidden-state "
+                "layer), regardless of speculator_type. See "
+                "https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/"
             )
 
 
@@ -900,6 +957,7 @@ def _preprocess_dataset(
 
 
 def _setup_eagle3_model(
+    speculator_type: str,
     verifier_model: str,
     data_path: str,
     draft_vocab_size: int | None = None,
@@ -911,8 +969,15 @@ def _setup_eagle3_model(
     target_layer_ids: list[int] | None = None,
     is_distributed: bool = False,
     rank: int = 0,
+    model_kwargs: dict | None = None,
 ):
-    """Build Eagle3 draft model with vocab mappings. Shared helper injected via inspect.getsource().
+    """Build a speculator draft model with vocab mappings.
+
+    This shared helper is injected via inspect.getsource().
+
+    Supports Eagle3, DFlash, DFlash2, and DSpark via each architecture's
+    ``from_training_args``. ``model_kwargs`` forwards any extra keys from
+    ``config.training_kwargs`` that aren't consumed by the named arguments above.
 
     This function is NOT called directly in the SDK. It is extracted as source
     code and injected into the script that runs inside the container.
@@ -920,14 +985,28 @@ def _setup_eagle3_model(
     Returns:
         Tuple of (model, verifier_config).
     """
+    import importlib
     import os
     from pathlib import Path
 
     import numpy as np
-    from speculators.models.eagle3.core import Eagle3DraftModel
     from speculators.train.vocab_mapping import build_vocab_mappings_from_distribution
     import torch
     from transformers import AutoConfig
+
+    draft_model_classes = {
+        "eagle3": ("speculators.models.eagle3.core", "Eagle3DraftModel"),
+        "dflash": ("speculators.models.dflash.core", "DFlashDraftModel"),
+        "dflash2": ("speculators.models.dflash2.core", "DFlash2DraftModel"),
+        "dspark": ("speculators.models.dspark.core", "DSparkDraftModel"),
+    }
+    if speculator_type not in draft_model_classes:
+        raise ValueError(
+            f"Unsupported speculator_type '{speculator_type}'. "
+            f"Supported: {sorted(draft_model_classes)}."
+        )
+    module_name, class_name = draft_model_classes[speculator_type]
+    draft_model_cls = getattr(importlib.import_module(module_name), class_name)
 
     verifier_config = AutoConfig.from_pretrained(verifier_model, token=os.environ.get("HF_TOKEN"))
     if hasattr(verifier_config, "text_config"):
@@ -985,11 +1064,24 @@ def _setup_eagle3_model(
         "t2d": t2d,
     }
     if target_layer_ids is not None:
-        # The verifier target layer isn't part of Eagle3's model input: passing
-        # only the first three here sizes fc/input_norm correctly at construction,
-        # matching what training actually concatenates.
+        # The verifier target layer isn't part of the draft model's input; its
+        # final ID is reserved for the distillation target used by CollateFn.
         from_training_kwargs["target_layer_ids"] = target_layer_ids[:-1]
-    model = Eagle3DraftModel.from_training_args(verifier_config, **from_training_kwargs)
+    if speculator_type in ("dflash", "dflash2", "dspark"):
+        # The DFlash family masks anchor tokens in forward() and raises if
+        # mask_token_id is unset; Eagle3 doesn't use masking.
+        from speculators.train.utils import resolve_mask_token_id
+
+        from_training_kwargs["mask_token_id"] = resolve_mask_token_id(
+            verifier_model,
+            target_vocab_size,
+            (model_kwargs or {}).get("mask_token_id"),
+            trust_remote_code=False,
+        )
+    # model_kwargs (from config.training_kwargs) is applied last so users can
+    # override any of the defaults above or add architecture-specific extras.
+    from_training_kwargs.update(model_kwargs or {})
+    model = draft_model_cls.from_training_args(verifier_config, **from_training_kwargs)
 
     return model, verifier_config
 
@@ -997,14 +1089,17 @@ def _setup_eagle3_model(
 def _update_draft_config_for_inference(
     save_path: str,
     target_hidden_size: int,
+    speculator_type: str,
+    target_layer_ids: list[int],
     rank: int = 0,
 ) -> None:
-    """Make saved Eagle3 draft configs inference-compatible (rank 0 only).
+    """Make saved draft configs inference-compatible (rank 0 only).
 
-    Training uses 4 target layers (3 input + 1 for the target distribution),
-    but inference expects 3. For every draft config.json under save_path, trim
-    the extraction-only 4th layer and set target_hidden_size. Configs already
-    at 3 layers are skipped, making the update idempotent.
+    Training uses len(target_layer_ids) target layers (N auxiliary input layers
+    plus 1 trailing layer for the target distribution), but inference expects
+    only the N auxiliary layers. For every draft config.json under save_path,
+    trim the extraction-only trailing layer and set target_hidden_size. Configs
+    already trimmed to N layers are skipped, making the update idempotent.
 
     The speculators Trainer saves checkpoints into subdirectories (0, 1, 2,
     checkpoint_best), so this function searches save_path recursively.
@@ -1017,6 +1112,13 @@ def _update_draft_config_for_inference(
     Args:
         save_path: Root directory containing saved checkpoints.
         target_hidden_size: Hidden size of verifier model's target layers.
+        speculator_type: Draft model architecture ("eagle3", "dflash", "dflash2", or
+            "dspark"). Eagle3 saves its aux hidden-state layer ids under a different
+            config key than the DFlash family.
+        target_layer_ids: The full layer-id list passed to training (N auxiliary
+            layers plus the trailing extraction-only layer). Its length is used to
+            detect an untrimmed config.json; only the first len(target_layer_ids) - 1
+            entries are kept.
         rank: Distributed training rank (default: 0).
     """
     import json
@@ -1026,17 +1128,24 @@ def _update_draft_config_for_inference(
     if rank != 0:
         return
 
-    layer_key = "eagle_aux_hidden_state_layer_ids"
+    aux_layer_config_keys = {
+        "eagle3": "eagle_aux_hidden_state_layer_ids",
+        "dflash": "aux_hidden_state_layer_ids",
+        "dflash2": "aux_hidden_state_layer_ids",
+        "dspark": "aux_hidden_state_layer_ids",
+    }
+    layer_key = aux_layer_config_keys.get(speculator_type, "aux_hidden_state_layer_ids")
+    untrimmed_len = len(target_layer_ids)
     patched = 0
     for config_path in Path(save_path).rglob("config.json"):
         with open(config_path) as f:
             config = json.load(f)
 
         layers = config.get(layer_key)
-        if not (isinstance(layers, list) and len(layers) == 4):
+        if not (isinstance(layers, list) and len(layers) == untrimmed_len):
             continue
 
-        config[layer_key] = layers[:3]
+        config[layer_key] = layers[:-1]
         config["target_hidden_size"] = target_hidden_size
         tmp_path = config_path.with_suffix(".json.tmp")
         with open(tmp_path, "w") as f:
@@ -1045,12 +1154,12 @@ def _update_draft_config_for_inference(
         patched += 1
         print(
             f"[Kubeflow] Updated {config_path}: {layer_key} {layers} -> "
-            f"{layers[:3]}, target_hidden_size={target_hidden_size}",
+            f"{layers[:-1]}, target_hidden_size={target_hidden_size}",
             flush=True,
         )
 
     print(
-        f"[Kubeflow] Updated {patched} Eagle3 draft config.json file(s) "
+        f"[Kubeflow] Updated {patched} {speculator_type} draft config.json file(s) "
         f"(target_hidden_size={target_hidden_size})",
         flush=True,
     )
@@ -1148,6 +1257,9 @@ def _speculator_data_only(
     import subprocess
     import sys
 
+    preprocessing_options = dict(preprocessing_kwargs or {})
+    request_timeout = preprocessing_options.pop("request_timeout", 120.0)
+
     hidden_states_dir = hidden_states_path or os.path.join(save_path, "hidden_states")
     os.makedirs(save_path, exist_ok=True)
     os.makedirs(hidden_states_dir, exist_ok=True)
@@ -1217,7 +1329,7 @@ def _speculator_data_only(
         total_seq_len,
         max_samples,
         render_endpoint=vllm_base,
-        preprocessing_kwargs=preprocessing_kwargs,
+        preprocessing_kwargs=preprocessing_options,
     )
 
     if "_start_data_progress_server" in globals():
@@ -1255,6 +1367,8 @@ def _speculator_data_only(
         str(world_size),
         "--rank",
         str(rank),
+        "--request-timeout",
+        str(request_timeout),
     ]
     if hidden_states_path:
         datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])
@@ -1299,6 +1413,7 @@ def _speculator_train_only(
     epochs: int,
     lr: float,
     total_seq_len: int,
+    speculator_type: str,
     draft_vocab_size: int | None = None,
     hidden_states_dtype: str = "bfloat16",
     num_layers: int = 1,
@@ -1328,7 +1443,6 @@ def _speculator_train_only(
     from pathlib import Path
 
     from hs_connectors import FileTransfer
-    from speculators.models.eagle3.data import shift_batch
     from speculators.train.data import ArrowDataset, CollateFn
     from speculators.train.distributed import (
         get_rank,
@@ -1344,7 +1458,12 @@ def _speculator_train_only(
     from torch.utils.data import DataLoader
 
     if target_layer_ids is None:
-        raise ValueError("target_layer_ids is required for Eagle3 training.")
+        raise ValueError("target_layer_ids is required for draft model training.")
+
+    # TrainerConfig rejects unknown kwargs, so only its own fields are filtered out for it.
+    extra_kwargs = dict(training_kwargs or {})
+    train_data_ratio = extra_kwargs.pop("train_data_ratio", 0.9)
+    trainer_overrides = {k: v for k, v in extra_kwargs.items() if k in TrainerConfig._fields}
 
     if "_set_phase" in globals():
         _set_phase("initializing", 0)  # noqa: F821
@@ -1364,6 +1483,7 @@ def _speculator_train_only(
     is_distributed = speculators_is_distributed()
 
     model, verifier_config = _setup_eagle3_model(
+        speculator_type=speculator_type,
         verifier_model=verifier_model,
         data_path=data_path,
         draft_vocab_size=draft_vocab_size,
@@ -1375,16 +1495,24 @@ def _speculator_train_only(
         target_layer_ids=target_layer_ids,
         is_distributed=is_distributed,
         rank=rank,
+        model_kwargs=extra_kwargs,
     )
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
+    # Eagle3 shifts hidden states by one position before collation; the DFlash
+    # family (DFlash, DFlash2, DSpark) consumes them unshifted.
+    preprocess_fn = None
+    if speculator_type == "eagle3":
+        from speculators.models.eagle3.data import shift_batch
+
+        preprocess_fn = shift_batch
     collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
         num_target_layers=len(target_layer_ids) - 1,
         dtype=hs_dtype,
-        preprocess=shift_batch,
+        preprocess=preprocess_fn,
     )
 
     hs_transfer = FileTransfer(Path(hidden_states_path))
@@ -1392,7 +1520,7 @@ def _speculator_train_only(
         max_len=max_len,
         datapath=data_path,
         transfer=hs_transfer,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="train",
         on_missing="skip",
         hidden_states_dtype=hs_dtype,
@@ -1401,7 +1529,7 @@ def _speculator_train_only(
         max_len=max_len,
         datapath=data_path,
         transfer=hs_transfer,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="val",
         on_missing="skip",
         hidden_states_dtype=hs_dtype,
@@ -1433,12 +1561,14 @@ def _speculator_train_only(
     with contextlib.suppress(NameError):
         _set_steps_per_epoch(len(train_loader))  # noqa: F821
 
-    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(
-        ttt_steps=ttt_steps,
-        ttt_step_loss_decay=1.0,
-        loss_fn="kl_div",
-        loss_implementation="fused",
-    )
+    model_trainer_kwargs = {
+        "ttt_steps": ttt_steps,
+        "ttt_step_loss_decay": 1.0,
+        "loss_fn": "kl_div",
+        "loss_implementation": "fused",
+    }
+    model_trainer_kwargs.update(extra_kwargs)
+    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(**model_trainer_kwargs)
 
     trainer_config_kwargs = {
         "lr": lr,
@@ -1456,9 +1586,8 @@ def _speculator_train_only(
         "hidden_states_dtype": hs_dtype,
         "log_freq": log_freq,
     }
-    trainer_config_kwargs.update(training_kwargs or {})
+    trainer_config_kwargs.update(trainer_overrides)
     config = TrainerConfig(**trainer_config_kwargs)
-
     if resume_from_checkpoint and rank == 0:
         interrupted_path = Path(save_path) / "interrupted"
         if interrupted_path.exists():
@@ -1478,10 +1607,12 @@ def _speculator_train_only(
     trainer = Trainer(model, config, train_loader, val_loader)
     trainer.run_training()
 
-    # Set config.json for inference (remove 4th layer, set target_hidden_size)
+    # Set config.json for inference (remove trailing layer, set target_hidden_size)
     _update_draft_config_for_inference(
         save_path=save_path,
         target_hidden_size=verifier_config.hidden_size,
+        speculator_type=speculator_type,
+        target_layer_ids=target_layer_ids,
         rank=rank,
     )
 
@@ -1496,6 +1627,7 @@ def _speculator_online(
     epochs: int,
     lr: float,
     total_seq_len: int,
+    speculator_type: str,
     draft_vocab_size: int | None = None,
     max_samples: int | None = None,
     preprocessing_kwargs: dict | None = None,
@@ -1532,8 +1664,15 @@ def _speculator_online(
     import contextlib
     import os
 
+    preprocessing_options = dict(preprocessing_kwargs or {})
+    request_timeout = preprocessing_options.pop("request_timeout", 120.0)
+
     if target_layer_ids is None:
-        raise ValueError("target_layer_ids is required for Eagle3 training.")
+        raise ValueError("target_layer_ids is required for draft model training.")
+
+    # TrainerConfig rejects unknown kwargs, so only its own fields are filtered out for it.
+    extra_kwargs = dict(training_kwargs or {})
+    train_data_ratio = extra_kwargs.pop("train_data_ratio", 0.9)
 
     if "_set_phase" in globals():
         _set_phase("waiting_for_vllm", 3)  # noqa: F821
@@ -1577,19 +1716,21 @@ def _speculator_online(
         total_seq_len,
         max_samples,
         render_endpoint=vllm_base,
-        preprocessing_kwargs=preprocessing_kwargs,
+        preprocessing_kwargs=preprocessing_options,
     )
 
     if "_set_phase" in globals():
         _set_phase("setting_up_model", 12)  # noqa: F821
 
-    from speculators.models.eagle3.data import shift_batch
     from speculators.train.data import ArrowDataset, CollateFn
     from speculators.train.trainer import Trainer, TrainerConfig
     from torch.utils.data import DataLoader
     from torch.utils.data.distributed import DistributedSampler
 
+    trainer_overrides = {k: v for k, v in extra_kwargs.items() if k in TrainerConfig._fields}
+
     model, verifier_config = _setup_eagle3_model(
+        speculator_type=speculator_type,
         verifier_model=verifier_model,
         data_path=data_dir,
         draft_vocab_size=draft_vocab_size,
@@ -1601,16 +1742,24 @@ def _speculator_online(
         target_layer_ids=target_layer_ids,
         is_distributed=is_distributed,
         rank=rank,
+        model_kwargs=extra_kwargs,
     )
 
     max_len = total_seq_len
     hs_dtype = getattr(torch, hidden_states_dtype)
+    # Eagle3 shifts hidden states by one position before collation; the DFlash
+    # family (DFlash, DFlash2, DSpark) consumes them unshifted.
+    preprocess_fn = None
+    if speculator_type == "eagle3":
+        from speculators.models.eagle3.data import shift_batch
+
+        preprocess_fn = shift_batch
     collate_fn = CollateFn(
         max_len,
         verifier_config.hidden_size,
         num_target_layers=len(target_layer_ids) - 1,
         dtype=hs_dtype,
-        preprocess=shift_batch,
+        preprocess=preprocess_fn,
     )
 
     train_dataset = ArrowDataset(
@@ -1618,18 +1767,20 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="train",
         hidden_states_dtype=hs_dtype,
+        request_timeout=request_timeout,
     )
     val_dataset = ArrowDataset(
         max_len=max_len,
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="val",
         hidden_states_dtype=hs_dtype,
+        request_timeout=request_timeout,
     )
 
     world_size = get_world_size()
@@ -1658,12 +1809,14 @@ def _speculator_online(
     with contextlib.suppress(NameError):
         _set_steps_per_epoch(len(train_loader))  # noqa: F821
 
-    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(
-        ttt_steps=ttt_steps,
-        ttt_step_loss_decay=1.0,
-        loss_fn="kl_div",
-        loss_implementation="fused",
-    )
+    model_trainer_kwargs = {
+        "ttt_steps": ttt_steps,
+        "ttt_step_loss_decay": 1.0,
+        "loss_fn": "kl_div",
+        "loss_implementation": "fused",
+    }
+    model_trainer_kwargs.update(extra_kwargs)
+    train_call_kwargs, val_call_kwargs = type(model).get_trainer_kwargs(**model_trainer_kwargs)
 
     trainer_config_kwargs = {
         "lr": lr,
@@ -1681,7 +1834,7 @@ def _speculator_online(
         "hidden_states_dtype": hs_dtype,
         "log_freq": log_freq,
     }
-    trainer_config_kwargs.update(training_kwargs or {})
+    trainer_config_kwargs.update(trainer_overrides)
     config = TrainerConfig(**trainer_config_kwargs)
 
     if resume_from_checkpoint and rank == 0:
@@ -1705,10 +1858,12 @@ def _speculator_online(
     trainer = Trainer(model, config, train_loader, val_loader)
     trainer.run_training()
 
-    # Set config.json for inference (remove 4th layer, set target_hidden_size)
+    # Set config.json for inference (remove trailing layer, set target_hidden_size)
     _update_draft_config_for_inference(
         save_path=output_dir,
         target_hidden_size=verifier_config.hidden_size,
+        speculator_type=speculator_type,
+        target_layer_ids=target_layer_ids,
         rank=rank,
     )
 
@@ -1916,6 +2071,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    total_seq_len={trainer.total_seq_len!r},\n"
         f"    draft_vocab_size={trainer.draft_vocab_size!r},\n"
         f"    hidden_states_dtype={cfg.hidden_states_dtype!r},\n"
+        f"    speculator_type={trainer.speculator_type.value!r},\n"
         f"    num_layers={cfg.num_layers!r},\n"
         f"    ttt_steps={cfg.ttt_steps!r},\n"
         f"    norm_before_residual={cfg.norm_before_residual!r},\n"
@@ -1947,6 +2103,7 @@ def _render_speculator_training_script(trainer: SpeculativeDecodingTrainer) -> s
         f"    max_samples={trainer.max_samples!r},\n"
         f"    preprocessing_kwargs={cfg.preprocessing_kwargs.to_dict()!r},\n"
         f"    hidden_states_dtype={cfg.hidden_states_dtype!r},\n"
+        f"    speculator_type={trainer.speculator_type.value!r},\n"
         f"    num_layers={cfg.num_layers!r},\n"
         f"    ttt_steps={cfg.ttt_steps!r},\n"
         f"    norm_before_residual={cfg.norm_before_residual!r},\n"
@@ -2128,12 +2285,22 @@ def apply_speculator_sidecar_overrides(
         )
 
     if cfg.vllm_speculative_config is not None:
+        # Eagle3 saves its aux hidden-state layer ids under a different config key
+        # than the DFlash family; keep in sync with _update_draft_config_for_inference's
+        # aux_layer_config_keys.
+        aux_layer_config_keys = {
+            "eagle3": "eagle_aux_hidden_state_layer_ids",
+            "dflash": "aux_hidden_state_layer_ids",
+            "dflash2": "aux_hidden_state_layer_ids",
+            "dspark": "aux_hidden_state_layer_ids",
+        }
+        layer_key = aux_layer_config_keys.get(
+            trainer.speculator_type.value, "aux_hidden_state_layer_ids"
+        )
         speculative_config: dict[str, Any] = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
-            "draft_model_config": {
-                "hf_config": {"eagle_aux_hidden_state_layer_ids": list(cfg.target_layer_ids or [])}
-            },
+            "draft_model_config": {"hf_config": {layer_key: list(cfg.target_layer_ids or [])}},
         }
         vllm_overrides = cfg.vllm_speculative_config.to_dict()
         vllm_overrides.pop("num_speculative_tokens", None)
