@@ -219,6 +219,36 @@ def test_empty_vllm_config_sends_extraction_defaults():
     }
 
 
+@pytest.mark.parametrize(
+    "speculator_type", [SpeculatorType.DFLASH, SpeculatorType.DFLASH2, SpeculatorType.DSPARK]
+)
+def test_vllm_speculative_config_uses_dflash_key(speculator_type):
+    """DFlash-family sidecar configs use 'aux_hidden_state_layer_ids', not the Eagle3 key."""
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.DATA_ONLY,
+        speculator_type=speculator_type,
+        dataset_name="ultrachat",
+        output_dir="pvc://test-pvc/speculator-output",
+        vllm_resources={"nvidia.com/gpu": 1},
+        config=SpeculatorConfig(
+            target_layer_ids=[0, 7, 14, 27],
+            vllm_speculative_config=VLLMSpeculativeConfig(),
+        ),
+    )
+
+    patch = apply_speculator_sidecar_overrides(trainer, [])[0]
+    pod_spec = patch["trainingRuntimeSpec"]["template"]["spec"]["replicatedJobs"][0]["template"][
+        "spec"
+    ]["template"]["spec"]
+    env = {entry["name"]: entry["value"] for entry in pod_spec["initContainers"][0]["env"]}
+
+    speculative_config = json.loads(env["SPECULATOR_VLLM_SPECULATIVE_CONFIG"])
+    assert speculative_config["draft_model_config"]["hf_config"] == {
+        "aux_hidden_state_layer_ids": [0, 7, 14, 27]
+    }
+
+
 def test_non_json_speculative_value_raises_native_serialization_error():
     """Let json.dumps report values that cannot be serialized to the RuntimePatch env."""
     trainer = SpeculativeDecodingTrainer(
@@ -353,6 +383,58 @@ def test_speculator_trainer_initialization():
     assert trainer.enable_progression_tracking is True
     assert trainer.metrics_port == 28080
     assert trainer.metrics_poll_interval_seconds == 30
+
+    print("test execution complete")
+
+
+def test_target_layer_ids_rejects_fewer_than_two_layers():
+    """Test that a target_layer_ids list shorter than 2 is rejected."""
+    print("Executing test: target_layer_ids rejects fewer than 2 layers")
+
+    with pytest.raises(ValueError, match="must have at least 2 layers"):
+        SpeculativeDecodingTrainer(
+            verifier_model="Qwen/Qwen3-8B",
+            mode=SpeculatorMode.TRAIN_ONLY,
+            training_resources={"nvidia.com/gpu": 1},
+            hidden_states_path="pvc://test-pvc/hidden_states",
+            data_path="pvc://test-pvc/arrow_dataset",
+            output_dir="pvc://test-pvc/output",
+            config=SpeculatorConfig(target_layer_ids=[18]),
+        )
+
+    print("test execution complete")
+
+
+@pytest.mark.parametrize("speculator_type", [SpeculatorType.DFLASH2, SpeculatorType.DSPARK])
+def test_target_layer_ids_accepts_custom_layer_count(speculator_type):
+    """Test that a non-default layer count (e.g. a 5-layer DFlash2/DSpark recipe) is accepted.
+
+    Upstream speculators 0.9.0 resolves target_layer_ids generically for every
+    speculator type (see speculators.models.utils.resolve_target_layer_ids); the
+    SDK's own convention of appending one trailing "target distribution" layer on
+    top of the real auxiliary layers isn't limited to the 3-auxiliary-layer default.
+    """
+    print(f"Executing test: target_layer_ids accepts custom layer count for {speculator_type}")
+
+    # 5 real auxiliary layers (2, 10, 18, 26, 34) + 1 trailing layer (36) that
+    # launch_vllm.py's --include-last-layer would append for a 36-layer verifier.
+    custom_layer_ids = [2, 10, 18, 26, 34, 36]
+    trainer = SpeculativeDecodingTrainer(
+        verifier_model="Qwen/Qwen3-8B",
+        mode=SpeculatorMode.TRAIN_ONLY,
+        speculator_type=speculator_type,
+        training_resources={"nvidia.com/gpu": 1},
+        hidden_states_path="pvc://test-pvc/hidden_states",
+        data_path="pvc://test-pvc/arrow_dataset",
+        output_dir="pvc://test-pvc/output",
+        config=SpeculatorConfig(target_layer_ids=custom_layer_ids),
+    )
+
+    assert trainer.config.target_layer_ids == custom_layer_ids
+
+    script = _render_speculator_training_script(trainer)
+    compile(script, "<test>", "exec")
+    assert f"target_layer_ids={custom_layer_ids!r}" in script
 
     print("test execution complete")
 
@@ -873,7 +955,10 @@ def test_update_draft_config_for_inference(tmp_path):
     )
 
     _update_draft_config_for_inference(
-        str(tmp_path), target_hidden_size=1024, speculator_type="eagle3"
+        str(tmp_path),
+        target_hidden_size=1024,
+        speculator_type="eagle3",
+        target_layer_ids=[2, 16, 29, 31],
     )
 
     draft_config = json.loads(draft_config_path.read_text())
@@ -3317,13 +3402,41 @@ def test_update_draft_config_for_inference_dflash_key(tmp_path, speculator_type)
     draft_config_path.write_text(json.dumps({"aux_hidden_state_layer_ids": [2, 16, 29, 31]}))
 
     _update_draft_config_for_inference(
-        str(tmp_path), target_hidden_size=1024, speculator_type=speculator_type
+        str(tmp_path),
+        target_hidden_size=1024,
+        speculator_type=speculator_type,
+        target_layer_ids=[2, 16, 29, 31],
     )
 
     draft_config = json.loads(draft_config_path.read_text())
     assert draft_config["aux_hidden_state_layer_ids"] == [2, 16, 29]
     assert draft_config["target_hidden_size"] == 1024
     assert "eagle_aux_hidden_state_layer_ids" not in draft_config
+
+
+def test_update_draft_config_for_inference_custom_layer_count(tmp_path):
+    """A non-default layer count (e.g. a 5-layer DFlash2/DSpark recipe) trims correctly.
+
+    The trim must drop exactly one trailing layer regardless of how many
+    auxiliary layers were configured, not assume the 3-auxiliary-layer default.
+    """
+    draft_path = tmp_path / "0"
+    draft_path.mkdir()
+    draft_config_path = draft_path / "config.json"
+    draft_config_path.write_text(
+        json.dumps({"aux_hidden_state_layer_ids": [2, 10, 18, 26, 34, 36]})
+    )
+
+    _update_draft_config_for_inference(
+        str(tmp_path),
+        target_hidden_size=1024,
+        speculator_type="dflash2",
+        target_layer_ids=[2, 10, 18, 26, 34, 36],
+    )
+
+    draft_config = json.loads(draft_config_path.read_text())
+    assert draft_config["aux_hidden_state_layer_ids"] == [2, 10, 18, 26, 34]
+    assert draft_config["target_hidden_size"] == 1024
 
 
 def test_train_only_script_uses_speculators_data_and_distributed_apis():

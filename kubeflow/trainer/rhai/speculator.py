@@ -553,10 +553,16 @@ class SpeculativeDecodingTrainer:
             if cfg.target_layer_ids is None:
                 raise ValueError(
                     f"config.target_layer_ids is required for {self.mode.name} mode "
-                    f"with a self-managed vLLM endpoint. "
-                    "Provide the layer IDs matching your vLLM configuration via "
-                    "SpeculatorConfig(target_layer_ids=[2, n//2, n-3, n]). "
-                    "See https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/#basic-usage"
+                    f"with a self-managed vLLM endpoint. Set it to the exact "
+                    "layer-id list your vLLM server extracts hidden states for: "
+                    "the N auxiliary layers the draft model trains on, plus one "
+                    "trailing layer id for the target distribution (typically the "
+                    "verifier's final hidden-state layer). If you started that "
+                    "vLLM server with the upstream launch_vllm.py CLI, this is the "
+                    "same list its --target-layer-ids resolves to, including the "
+                    "trailing layer its --include-last-layer flag adds by default. "
+                    "Set it via SpeculatorConfig(target_layer_ids=[...]). See "
+                    "https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/"
                 )
 
         if self.mode == SpeculatorMode.OFFLINE and not self.vllm_endpoint:
@@ -804,9 +810,16 @@ class SpeculativeDecodingTrainer:
                     raise ValueError(
                         "config.target_layer_ids is required when verifier_model is a "
                         "PVC URI. The SDK cannot read the model config from the PVC to "
-                        "auto-detect layers. Provide target_layer_ids explicitly via "
-                        "SpeculatorConfig(target_layer_ids=[2, n//2, n-3, n]). "
-                        "See https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/#basic-usage"
+                        "auto-detect layers, so set it explicitly: the N auxiliary "
+                        "hidden-state layers the draft model trains on, plus one "
+                        "trailing layer id for the target distribution (typically "
+                        "the verifier's final hidden-state layer). This exact list "
+                        "is what the SDK sends to the managed vLLM sidecar for "
+                        "extraction (DATA_ONLY/ONLINE mode), or must match the "
+                        "layers already present in your pre-generated hidden-state "
+                        "data (TRAIN_ONLY mode). Set it via "
+                        "SpeculatorConfig(target_layer_ids=[...]). See "
+                        "https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/"
                     )
             else:
                 if cfg.target_layer_ids is None:
@@ -843,12 +856,15 @@ class SpeculativeDecodingTrainer:
                     self.config = cfg
 
         cfg = self.config or SpeculatorConfig()
-        if cfg.target_layer_ids is not None and len(cfg.target_layer_ids) != 4:
+        if cfg.target_layer_ids is not None and len(cfg.target_layer_ids) < 2:
             raise ValueError(
-                f"config.target_layer_ids must have exactly 4 layers, "
+                f"config.target_layer_ids must have at least 2 layers, "
                 f"got {len(cfg.target_layer_ids)}: {cfg.target_layer_ids}. "
-                f"Draft model training requires 4 layers (3 as input + 1 for target "
-                f"distribution), regardless of speculator_type."
+                "It must list the N auxiliary hidden-state layers the draft "
+                "model trains on, plus one trailing layer id for the target "
+                "distribution (typically the verifier's final hidden-state "
+                "layer), regardless of speculator_type. See "
+                "https://docs.vllm.ai/projects/speculators/en/latest/cli/launch_vllm/"
             )
 
 
@@ -1074,14 +1090,16 @@ def _update_draft_config_for_inference(
     save_path: str,
     target_hidden_size: int,
     speculator_type: str,
+    target_layer_ids: list[int],
     rank: int = 0,
 ) -> None:
     """Make saved draft configs inference-compatible (rank 0 only).
 
-    Training uses 4 target layers (3 input + 1 for the target distribution),
-    but inference expects 3. For every draft config.json under save_path, trim
-    the extraction-only 4th layer and set target_hidden_size. Configs already
-    at 3 layers are skipped, making the update idempotent.
+    Training uses len(target_layer_ids) target layers (N auxiliary input layers
+    plus 1 trailing layer for the target distribution), but inference expects
+    only the N auxiliary layers. For every draft config.json under save_path,
+    trim the extraction-only trailing layer and set target_hidden_size. Configs
+    already trimmed to N layers are skipped, making the update idempotent.
 
     The speculators Trainer saves checkpoints into subdirectories (0, 1, 2,
     checkpoint_best), so this function searches save_path recursively.
@@ -1097,6 +1115,10 @@ def _update_draft_config_for_inference(
         speculator_type: Draft model architecture ("eagle3", "dflash", "dflash2", or
             "dspark"). Eagle3 saves its aux hidden-state layer ids under a different
             config key than the DFlash family.
+        target_layer_ids: The full layer-id list passed to training (N auxiliary
+            layers plus the trailing extraction-only layer). Its length is used to
+            detect an untrimmed config.json; only the first len(target_layer_ids) - 1
+            entries are kept.
         rank: Distributed training rank (default: 0).
     """
     import json
@@ -1113,16 +1135,17 @@ def _update_draft_config_for_inference(
         "dspark": "aux_hidden_state_layer_ids",
     }
     layer_key = aux_layer_config_keys.get(speculator_type, "aux_hidden_state_layer_ids")
+    untrimmed_len = len(target_layer_ids)
     patched = 0
     for config_path in Path(save_path).rglob("config.json"):
         with open(config_path) as f:
             config = json.load(f)
 
         layers = config.get(layer_key)
-        if not (isinstance(layers, list) and len(layers) == 4):
+        if not (isinstance(layers, list) and len(layers) == untrimmed_len):
             continue
 
-        config[layer_key] = layers[:3]
+        config[layer_key] = layers[:-1]
         config["target_hidden_size"] = target_hidden_size
         tmp_path = config_path.with_suffix(".json.tmp")
         with open(tmp_path, "w") as f:
@@ -1131,7 +1154,7 @@ def _update_draft_config_for_inference(
         patched += 1
         print(
             f"[Kubeflow] Updated {config_path}: {layer_key} {layers} -> "
-            f"{layers[:3]}, target_hidden_size={target_hidden_size}",
+            f"{layers[:-1]}, target_hidden_size={target_hidden_size}",
             flush=True,
         )
 
@@ -1584,11 +1607,12 @@ def _speculator_train_only(
     trainer = Trainer(model, config, train_loader, val_loader)
     trainer.run_training()
 
-    # Set config.json for inference (remove 4th layer, set target_hidden_size)
+    # Set config.json for inference (remove trailing layer, set target_hidden_size)
     _update_draft_config_for_inference(
         save_path=save_path,
         target_hidden_size=verifier_config.hidden_size,
         speculator_type=speculator_type,
+        target_layer_ids=target_layer_ids,
         rank=rank,
     )
 
@@ -1834,11 +1858,12 @@ def _speculator_online(
     trainer = Trainer(model, config, train_loader, val_loader)
     trainer.run_training()
 
-    # Set config.json for inference (remove 4th layer, set target_hidden_size)
+    # Set config.json for inference (remove trailing layer, set target_hidden_size)
     _update_draft_config_for_inference(
         save_path=output_dir,
         target_hidden_size=verifier_config.hidden_size,
         speculator_type=speculator_type,
+        target_layer_ids=target_layer_ids,
         rank=rank,
     )
 
@@ -2260,12 +2285,22 @@ def apply_speculator_sidecar_overrides(
         )
 
     if cfg.vllm_speculative_config is not None:
+        # Eagle3 saves its aux hidden-state layer ids under a different config key
+        # than the DFlash family; keep in sync with _update_draft_config_for_inference's
+        # aux_layer_config_keys.
+        aux_layer_config_keys = {
+            "eagle3": "eagle_aux_hidden_state_layer_ids",
+            "dflash": "aux_hidden_state_layer_ids",
+            "dflash2": "aux_hidden_state_layer_ids",
+            "dspark": "aux_hidden_state_layer_ids",
+        }
+        layer_key = aux_layer_config_keys.get(
+            trainer.speculator_type.value, "aux_hidden_state_layer_ids"
+        )
         speculative_config: dict[str, Any] = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
-            "draft_model_config": {
-                "hf_config": {"eagle_aux_hidden_state_layer_ids": list(cfg.target_layer_ids or [])}
-            },
+            "draft_model_config": {"hf_config": {layer_key: list(cfg.target_layer_ids or [])}},
         }
         vllm_overrides = cfg.vllm_speculative_config.to_dict()
         vllm_overrides.pop("num_speculative_tokens", None)
