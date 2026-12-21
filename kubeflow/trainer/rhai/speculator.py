@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import inspect
 import json
+import math
 import textwrap
 from typing import Any
 
@@ -237,8 +238,10 @@ class SpeculatorConfig:
         datagen_concurrency: Number of concurrent requests to vLLM for hidden state
             extraction (default: 4).
         preprocessing_kwargs: Raw upstream preprocessing kwargs for DATA_ONLY, OFFLINE,
-            and ONLINE modes.
-        training_kwargs: Raw upstream kwargs for TRAIN_ONLY, OFFLINE, and ONLINE modes.
+            and ONLINE modes. The SDK also consumes an optional ``request_timeout`` key
+            here for per-request vLLM hidden-state generation.
+        training_kwargs: Raw upstream ``TrainerConfig`` kwargs for TRAIN_ONLY, OFFLINE,
+            and ONLINE modes. They override matching SDK-generated trainer arguments.
         target_layer_ids: Specific layer IDs for hidden state extraction. When ``None``,
             auto-selected from the verifier model architecture.
         from_pretrained: Path to a pretrained draft model to resume training from.
@@ -272,6 +275,17 @@ class SpeculatorConfig:
         for name in ("preprocessing_kwargs", "training_kwargs"):
             if not isinstance(getattr(self, name), SpeculatorsKwargs):
                 raise ValueError(f"{name} must be a SpeculatorsKwargs object.")
+        request_timeout = self.preprocessing_kwargs.to_dict().get("request_timeout", 120.0)
+        if (
+            isinstance(request_timeout, bool)
+            or not isinstance(request_timeout, (int, float))
+            or not math.isfinite(request_timeout)
+            or request_timeout <= 0
+        ):
+            raise ValueError(
+                "preprocessing_kwargs['request_timeout'] must be a positive finite number, "
+                f"got {request_timeout!r}."
+            )
         if self.vllm_speculative_config is not None and not isinstance(
             self.vllm_speculative_config, VLLMSpeculativeConfig
         ):
@@ -1207,6 +1221,9 @@ def _speculator_data_only(
     import subprocess
     import sys
 
+    preprocessing_options = dict(preprocessing_kwargs or {})
+    request_timeout = preprocessing_options.pop("request_timeout", 120.0)
+
     hidden_states_dir = hidden_states_path or os.path.join(save_path, "hidden_states")
     os.makedirs(save_path, exist_ok=True)
     os.makedirs(hidden_states_dir, exist_ok=True)
@@ -1276,7 +1293,7 @@ def _speculator_data_only(
         total_seq_len,
         max_samples,
         render_endpoint=vllm_base,
-        preprocessing_kwargs=preprocessing_kwargs,
+        preprocessing_kwargs=preprocessing_options,
     )
 
     if "_start_data_progress_server" in globals():
@@ -1314,6 +1331,8 @@ def _speculator_data_only(
         str(world_size),
         "--rank",
         str(rank),
+        "--request-timeout",
+        str(request_timeout),
     ]
     if hidden_states_path:
         datagen_cmd.extend(["--hidden-states-dir", hidden_states_path])
@@ -1607,6 +1626,9 @@ def _speculator_online(
     import contextlib
     import os
 
+    preprocessing_options = dict(preprocessing_kwargs or {})
+    request_timeout = preprocessing_options.pop("request_timeout", 120.0)
+
     if target_layer_ids is None:
         raise ValueError("target_layer_ids is required for draft model training.")
 
@@ -1655,7 +1677,7 @@ def _speculator_online(
         total_seq_len,
         max_samples,
         render_endpoint=vllm_base,
-        preprocessing_kwargs=preprocessing_kwargs,
+        preprocessing_kwargs=preprocessing_options,
     )
 
     if "_set_phase" in globals():
@@ -1709,6 +1731,7 @@ def _speculator_online(
         train_ratio=0.9,
         split="train",
         hidden_states_dtype=hs_dtype,
+        request_timeout=request_timeout,
     )
     val_dataset = ArrowDataset(
         max_len=max_len,
@@ -1718,6 +1741,7 @@ def _speculator_online(
         train_ratio=0.9,
         split="val",
         hidden_states_dtype=hs_dtype,
+        request_timeout=request_timeout,
     )
 
     world_size = get_world_size()

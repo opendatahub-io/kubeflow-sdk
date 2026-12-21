@@ -78,6 +78,15 @@ def test_speculator_config_requires_speculators_kwargs_objects():
         SpeculatorConfig(preprocessing_kwargs={"skip_token_freq": False})
 
 
+@pytest.mark.parametrize("request_timeout", [0, -1, True, "300"])
+def test_preprocessing_request_timeout_must_be_positive_number(request_timeout):
+    with pytest.raises(
+        ValueError,
+        match=r"preprocessing_kwargs\['request_timeout'\] must be a positive finite number",
+    ):
+        SpeculatorConfig(preprocessing_kwargs=SpeculatorsKwargs(request_timeout=request_timeout))
+
+
 def test_new_config_fields_are_keyword_only():
     """New options don't shift the existing positional dataclass arguments."""
     from inspect import Parameter, signature
@@ -1586,7 +1595,10 @@ def test_data_only_script_uses_local_offline_generation_script():
         training_resources={"nvidia.com/gpu": 1},
         dataset_name="ultrachat",
         output_dir="pvc://shared/datagen_output",
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 16, 29, 31],
+            preprocessing_kwargs=SpeculatorsKwargs(request_timeout=300),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -1596,9 +1608,12 @@ def test_data_only_script_uses_local_offline_generation_script():
     assert "base64.b64decode(_DATAGEN_SCRIPT_B64)" in script
     assert 'script_path = "/tmp/generate_offline_data.py"' in script
     assert "sys.executable,\n        script_path" in script
+    assert "preprocessing_kwargs={'request_timeout': 300}" in script
+    assert 'preprocessing_options.pop("request_timeout", 120.0)' in script
+    assert '"--request-timeout"' in script
     assert '"--preprocessed-data"' in script
     assert '"--output"' in script
-    assert "preprocessing_kwargs={}" in script
+    assert "preprocessing_kwargs=preprocessing_options" in script
     assert "/tmp/data_generation_offline.py" not in script
 
     encoded_script = next(
@@ -2595,7 +2610,10 @@ def test_online_script_uses_on_missing_generate():
         output_dir="pvc://test-pvc/output",
         training_resources={"nvidia.com/gpu": 2},
         vllm_resources={"nvidia.com/gpu": 1},
-        config=SpeculatorConfig(target_layer_ids=[2, 16, 29, 31]),
+        config=SpeculatorConfig(
+            target_layer_ids=[2, 16, 29, 31],
+            preprocessing_kwargs=SpeculatorsKwargs(request_timeout=300),
+        ),
     )
 
     script = _render_speculator_training_script(trainer)
@@ -2609,6 +2627,8 @@ def test_online_script_uses_on_missing_generate():
     val_sampler_block = script[val_sampler_start:val_sampler_end]
 
     assert 'on_missing="generate"' in val_dataset_block
+    assert "request_timeout=request_timeout" in val_dataset_block
+    assert 'preprocessing_options.pop("request_timeout", 120.0)' in script
     assert "DistributedSampler" in script
     assert "train_ratio=0.9" in val_dataset_block
     assert 'split="val"' in val_dataset_block
