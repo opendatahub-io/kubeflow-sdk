@@ -78,6 +78,15 @@ def test_speculator_config_requires_speculators_kwargs_objects():
         SpeculatorConfig(preprocessing_kwargs={"skip_token_freq": False})
 
 
+@pytest.mark.parametrize("train_data_ratio", [0, -0.1, 1, True, "0.99"])
+def test_training_kwargs_reject_invalid_train_data_ratio(train_data_ratio):
+    with pytest.raises(
+        ValueError,
+        match=r"training_kwargs\['train_data_ratio'\] must be a number between 0 and 1",
+    ):
+        SpeculatorConfig(training_kwargs=SpeculatorsKwargs(train_data_ratio=train_data_ratio))
+
+
 @pytest.mark.parametrize("request_timeout", [0, -1, True, "300"])
 def test_preprocessing_request_timeout_must_be_positive_number(request_timeout):
     with pytest.raises(
@@ -2613,6 +2622,7 @@ def test_online_script_uses_on_missing_generate():
         config=SpeculatorConfig(
             target_layer_ids=[2, 16, 29, 31],
             preprocessing_kwargs=SpeculatorsKwargs(request_timeout=300),
+            training_kwargs=SpeculatorsKwargs(train_data_ratio=0.99),
         ),
     )
 
@@ -2630,7 +2640,8 @@ def test_online_script_uses_on_missing_generate():
     assert "request_timeout=request_timeout" in val_dataset_block
     assert 'preprocessing_options.pop("request_timeout", 120.0)' in script
     assert "DistributedSampler" in script
-    assert "train_ratio=0.9" in val_dataset_block
+    assert "train_ratio=train_data_ratio" in val_dataset_block
+    assert 'train_data_ratio = extra_kwargs.pop("train_data_ratio", 0.9)' in script
     assert 'split="val"' in val_dataset_block
     assert "val_sampler = DistributedSampler(" in val_sampler_block
     assert "shuffle=False" in val_sampler_block
@@ -3273,14 +3284,21 @@ def test_training_kwargs_routes_between_model_and_trainer_config():
         output_dir="pvc://test-pvc/output",
         config=SpeculatorConfig(
             target_layer_ids=[2, 16, 29, 31],
-            training_kwargs=SpeculatorsKwargs(block_size=16, optimizer="muon"),
+            training_kwargs=SpeculatorsKwargs(
+                block_size=16, optimizer="muon", train_data_ratio=0.99
+            ),
         ),
     )
 
     script = _render_speculator_training_script(trainer)
     compile(script, "<test>", "exec")
 
-    assert "training_kwargs={'block_size': 16, 'optimizer': 'muon'}" in script
+    assert (
+        "training_kwargs={'block_size': 16, 'optimizer': 'muon', 'train_data_ratio': 0.99}"
+        in script
+    )
+    assert 'train_data_ratio = extra_kwargs.pop("train_data_ratio", 0.9)' in script
+    assert "train_ratio=train_data_ratio" in script
     assert (
         "trainer_overrides = {k: v for k, v in extra_kwargs.items() if k in TrainerConfig._fields}"
         in script
@@ -3328,7 +3346,7 @@ def test_train_only_script_uses_speculators_data_and_distributed_apis():
     assert "noise_transforms" not in script
     assert "AddUniformNoise" not in script
     assert "FileTransfer(Path(hidden_states_path))" in script
-    assert "train_ratio=0.9" in script
+    assert "train_ratio=train_data_ratio" in script
     assert 'split="train"' in script
     assert 'split="val"' in script
     assert "num_target_layers=len(target_layer_ids) - 1" in script

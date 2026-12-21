@@ -242,6 +242,8 @@ class SpeculatorConfig:
             here for per-request vLLM hidden-state generation.
         training_kwargs: Raw upstream ``TrainerConfig`` kwargs for TRAIN_ONLY, OFFLINE,
             and ONLINE modes. They override matching SDK-generated trainer arguments.
+            The SDK consumes ``train_data_ratio`` from this mapping to choose the
+            train/validation split.
         target_layer_ids: Specific layer IDs for hidden state extraction. When ``None``,
             auto-selected from the verifier model architecture.
         from_pretrained: Path to a pretrained draft model to resume training from.
@@ -285,6 +287,17 @@ class SpeculatorConfig:
             raise ValueError(
                 "preprocessing_kwargs['request_timeout'] must be a positive finite number, "
                 f"got {request_timeout!r}."
+            )
+        train_data_ratio = self.training_kwargs.to_dict().get("train_data_ratio", 0.9)
+        if (
+            isinstance(train_data_ratio, bool)
+            or not isinstance(train_data_ratio, (int, float))
+            or not math.isfinite(train_data_ratio)
+            or not 0 < train_data_ratio < 1
+        ):
+            raise ValueError(
+                "training_kwargs['train_data_ratio'] must be a number between 0 and 1 "
+                f"(exclusive), got {train_data_ratio!r}."
             )
         if self.vllm_speculative_config is not None and not isinstance(
             self.vllm_speculative_config, VLLMSpeculativeConfig
@@ -1426,6 +1439,7 @@ def _speculator_train_only(
 
     # TrainerConfig rejects unknown kwargs, so only its own fields are filtered out for it.
     extra_kwargs = dict(training_kwargs or {})
+    train_data_ratio = extra_kwargs.pop("train_data_ratio", 0.9)
     trainer_overrides = {k: v for k, v in extra_kwargs.items() if k in TrainerConfig._fields}
 
     if "_set_phase" in globals():
@@ -1483,7 +1497,7 @@ def _speculator_train_only(
         max_len=max_len,
         datapath=data_path,
         transfer=hs_transfer,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="train",
         on_missing="skip",
         hidden_states_dtype=hs_dtype,
@@ -1492,7 +1506,7 @@ def _speculator_train_only(
         max_len=max_len,
         datapath=data_path,
         transfer=hs_transfer,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="val",
         on_missing="skip",
         hidden_states_dtype=hs_dtype,
@@ -1634,6 +1648,7 @@ def _speculator_online(
 
     # TrainerConfig rejects unknown kwargs, so only its own fields are filtered out for it.
     extra_kwargs = dict(training_kwargs or {})
+    train_data_ratio = extra_kwargs.pop("train_data_ratio", 0.9)
 
     if "_set_phase" in globals():
         _set_phase("waiting_for_vllm", 3)  # noqa: F821
@@ -1728,7 +1743,7 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="train",
         hidden_states_dtype=hs_dtype,
         request_timeout=request_timeout,
@@ -1738,7 +1753,7 @@ def _speculator_online(
         datapath=data_dir,
         on_missing="generate",
         vllm_endpoint=vllm_endpoint,
-        train_ratio=0.9,
+        train_ratio=train_data_ratio,
         split="val",
         hidden_states_dtype=hs_dtype,
         request_timeout=request_timeout,
